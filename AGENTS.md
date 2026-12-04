@@ -1,0 +1,72 @@
+# claude-side-chicks
+
+Claude Code mods (plugins of function hooks) that each run a low-effort fork of the cached conversation and show at most
+one side note in the band above the prompt. Every mod shares one engine; a mod differs only in its `shape.ts`.
+
+## Layout
+
+```
+.claude-plugin/marketplace.json   # makes the repo a marketplace: lists every mod except template/ by folder
+template/                         # the mod to copy; loadable as is (name "template"), not listed in the marketplace
+you-should-know/                  # flags one thing you or Claude might miss; desktop app only (skipSurfaces: terminal)
+are-you-sure/                     # at turn end: a confident, unbacked claim with real stakes → the doubting question
+<mod>/.claude-plugin/plugin.json  # name = folder name = shape.name = the slash command
+<mod>/hooks/hooks.json            # { "modules": ["./register.tsx"] }
+<mod>/hooks/register.tsx          # export const register: Register = on => hooks(on, shape)
+<mod>/hooks/engine.tsx            # the engine: identical in every mod
+<mod>/hooks/engine.test.tsx       # the engine's tests, run against that folder's shape: identical in every mod
+<mod>/hooks/shape.ts              # the mod itself: look lines, tags, word limit, rhythm, skipped surfaces, button
+new-mod                           # ./new-mod <name>: copies template/ to <name>/ and sets the name in both places
+sync-engine                       # copies template/'s engine.tsx + engine.test.tsx into every mod
+tests/run                         # the only test entry point
+```
+
+## Commands
+
+```bash
+tests/run                    # every mod: engine copies match template/'s, names agree, marketplace entry,
+                             #   claude plugin validate (incl. type errors), claude plugin test; ~4 s for all three
+tests/run are-you-sure       # one or more mods by folder name
+./new-mod <name>             # then edit <name>/hooks/shape.ts, the description in plugin.json, and marketplace.json
+./sync-engine                # after changing template/hooks/engine.tsx or engine.test.tsx
+claude --plugin-dir ./<mod>  # try a mod in a real session (watched: saving reloads it)
+                             #   then /<mod> sample shows the shape's sample note (no fork, free); /<mod> = status + token totals
+```
+
+Needs the `claude` CLI on PATH. The tests never call a model: `engine.test.tsx` stands in for the engine (fork, store,
+surfaces, prompt box) through `claude-code/testing`.
+
+## Changing things
+
+- **Engine changes go in `template/hooks/` only**, then `./sync-engine`. `tests/run` fails while any copy differs. The
+  copies exist because an installed plugin receives only its own folder: a mod can't import from a sibling or the root.
+- **A new `Shape` field**: add it to the type in `engine.tsx`, give it a value in every `shape.ts` (template's with a
+  comment saying what it does), and cover it in `engine.test.tsx` in a way that holds for any shape.
+- **`engine.test.tsx` must pass for every shape**: derive expectations from `shape` (`N`, `TRIGGER`, `SURFACES`), never
+  from one mod's values. A shape-specific test would need its own file in that mod.
+- **Renaming a mod** touches the folder, `plugin.json` `name`, `shape.name` and `marketplace.json`; `tests/run` checks all four.
+  A new name means a new `$.store`: shown topics and the backoff count start over for whoever has it installed.
+- Bump `version` in a mod's `plugin.json` when its behaviour changes: installed copies pick up changes only through
+  `claude plugin update` (a new version or commit), and the version is what users see.
+
+## Design constraints (found by the module loader or validate refusing the code)
+
+- `register` must be `export const register: Register = on => …` declared in `register.tsx` itself. A `register` built by
+  a factory (`makeRegister(shape)`) is refused as "exported as something other than a const function".
+- Every function that receives `$` must be a top-level function declaration (or a top-level const bound to one) in its
+  file, or imported from the mod's own files. Closures inside `hooks()` that take `$` are refused; that is why
+  `check`, `act`, `status` … take `(st, shape, $)` explicitly.
+- No `import()` anywhere: a module holding one does not load. Files of the mod are imported with `import` declarations.
+- The fork must send the main thread's prefix unchanged (`$.model.fork` with only a prompt and `effort`) so it is served
+  from the prompt cache. Changing its system prompt or tools would make every check pay full input price.
+- `turn.step` hooks are async generators (`async function* (…) { return yield* next(e) }`), the only form that loads there.
+- Never hold up the person's prompt: the `prompt.submit` hook swallows its own errors, and checks run unawaited (`void … .catch`).
+
+## Behaviour the tests pin
+
+- No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
+- Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
+- At most one check per turn; requests since the last check carry over between turns.
+- Backoff: after `freeIgnores` ignored notes in a row, skip 1, 2, 4 … `skipCap` checks; the action button or Dismiss resets it.
+- Shown topics are kept in `$.store` (`known`, last 40), listed to the fork, and a repeat is dropped as `duplicate`.
+- A check that finishes after a newer typed prompt is dropped as `stale`.
