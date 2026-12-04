@@ -18,6 +18,8 @@ export const shape: Shape = {
     'hard to undo, or a lot of wasted time.',
     'Skip: claims the agent checked (something above shows it), claims the person already questioned, statements the agent itself',
     'marked as unsure, cheap-to-fix or low-stakes things, and matters of taste.',
+    'Fit it to the person: skip a claim they have shown they know to be true, by using it correctly or confirming it themselves.',
+    'When in doubt, NONE.',
   ],
   tags: [{ label: 'Are you sure?', means: 'a confident claim worth doubting', color: 'warning' }],
   maxWords: 50,
@@ -32,12 +34,24 @@ export const shape: Shape = {
     label: 'Ask it',
     prompt: note => note.note,
   },
-  explain: null,
-  knownLabel: null,
+  explain: {
+    label: 'Show more',
+    maxWords: 100,
+    style:
+      'for a reader coming back from something else who remembers nothing of this session. Say what Claude claimed and where,'
+      + ' why nothing in the conversation backs it, what it would cost if it is wrong (bold that part), and the quickest way to'
+      + ' check it. Plain words; explain any term the person has not used; call things by their real names, not pronouns.'
+      + ' 3 to 5 short bullets.',
+  },
+  knownLabel: 'I know this',
   sample: {
     tag: 'Are you sure?',
     topic: 'sample',
     note: "Are you sure the side check is served from the prompt cache like the CLI's? I don't want to burn my usage for nothing. Check before we rely on it.",
+    explain:
+      '**The cache claim was never checked**\n\n- Claude said the side check reads the conversation from the prompt cache.'
+      + '\n- Nothing above shows it: no token counts, no docs.\n- **If it is wrong, every check pays full price for the whole'
+      + ' conversation.**\n- Quickest check: run /are-you-sure and look at the cache read and cache write totals.',
   },
 
   clearAfterPrompts: 2,

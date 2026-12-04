@@ -85,8 +85,9 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the buttons.
 you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or **Dismiss** (just
 this once). **Show more** opens details the side check wrote along with the note, so they cost nothing extra, with
-**Discuss in chat** (puts a question about the note in your prompt box) and **Close** under them. are-you-sure has
-**Ask it** and **Dismiss**.
+**Discuss in chat** (puts a question about the note in your prompt box) and **Close** under them. are-you-sure works the
+same way: its details say what Claude claimed, what being wrong would cost and how to check, and **Ask it** under them
+puts the question in your prompt box.
 
 ## Make your own
 
