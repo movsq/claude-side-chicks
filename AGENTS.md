@@ -59,6 +59,9 @@ surfaces, prompt box) through `claude-code/testing`.
 - No `import()` anywhere: a module holding one does not load. Files of the mod are imported with `import` declarations.
 - The fork must send the main thread's prefix unchanged (`$.model.fork` with only a prompt and `effort`) so it is served
   from the prompt cache. Changing its system prompt or tools would make every check pay full input price.
+- A fork resends the main thread's *last request*, so it never holds that request's reply. At turn end the engine passes
+  `turn.complete`'s `e.answer` in the prompt (`<last_reply>`), or every turn-end check would judge the turn without its
+  final message. Mid-turn checks start at a request, before it is sent, so they lag one step behind (left as is).
 - `turn.step` hooks are async generators (`async function* (…) { return yield* next(e) }`), the only form that loads there.
 - Never hold up the person's prompt: the `prompt.submit` hook swallows its own errors, and checks run unawaited (`void … .catch`).
 

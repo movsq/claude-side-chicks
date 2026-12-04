@@ -98,9 +98,17 @@ const fresh = (): State => ({
 export const skipsAfter = (shape: Shape, ignoredInARow: number) =>
   ignoredInARow <= shape.freeIgnores ? 0 : Math.min(shape.skipCap, 2 ** (ignoredInARow - shape.freeIgnores - 1))
 
-export const instructions = (shape: Shape, known: string[]) =>
+// A fork resends the main thread's last request, so at turn end it holds everything but the reply that request produced:
+// turn.complete's answer is handed over in the prompt (after the cached prefix: only its own tokens are uncached).
+const REPLY_MAX = 24_000
+
+export const instructions = (shape: Shape, known: string[], reply = '') =>
   [
     'Stop being the assistant for this one reply: you are now a side reviewer reading the conversation above. Use no tools.',
+    reply.trim() === ''
+      ? ''
+      : "The main agent's last reply, written after the request you are reading, so it is not in the conversation above:\n"
+        + `<last_reply>\n${reply.trim().slice(0, REPLY_MAX)}\n</last_reply>`,
     ...shape.look,
     "Most turns have nothing worth flagging; then reply with exactly NONE.",
     'Otherwise reply with exactly one line of JSON and nothing else:',
@@ -110,7 +118,7 @@ export const instructions = (shape: Shape, known: string[]) =>
     known.length === 0
       ? ''
       : `Already flagged earlier (never repeat these, even reworded):\n${known.map(t => `- ${t}`).join('\n')}`,
-  ].join('\n')
+  ].filter(line => line !== '').join('\n')
 
 export const parse = (shape: Shape, text: string): Note | null => {
   const line = text.trim()
@@ -143,7 +151,7 @@ async function log($: EngineInterface, check: Check) {
   await $.store.set('checks', [...list, check].slice(-CHECKS_KEPT))
 }
 
-async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string) {
+async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string, lastReply = '') {
   if (!st.hasTyped || st.isMuted || st.isChecking || st.current !== null || st.checkedTurn === turnId) return
   // Claimed before the first await, so a second trigger in the meantime returns above.
   st.checkedTurn = turnId
@@ -161,7 +169,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       return
     }
     const known = await readKnown($)
-    const reply = await $.model.fork({ prompt: instructions(shape, known), effort: 'low' })
+    const reply = await $.model.fork({ prompt: instructions(shape, known, lastReply), effort: 'low' })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
       await log($, { at: startedAt, trigger, outcome: 'failed', ms })
@@ -300,7 +308,7 @@ export function hooks(on: On, shape: Shape) {
       e.agentId === undefined && !e.isAborted && e.reason !== 'refusal'
       && shape.turnEndMin !== null && st.unchecked >= shape.turnEndMin
     ) {
-      void check(st, shape, $, 'end', e.turnId).catch(() => undefined)
+      void check(st, shape, $, 'end', e.turnId, e.answer).catch(() => undefined)
     }
     return result
   })

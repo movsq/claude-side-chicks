@@ -61,7 +61,7 @@ async function turn($: Engine, rig: Rig, turnId: string, requests: number, over:
     await rig.clock.advance(0)
   }
   await $.turn.complete({
-    answer: 'done', durationMs: 10, isAborted: false, turnId, reason: 'answer', usage: null, ...over,
+    answer: `final answer ${turnId}`, durationMs: 10, isAborted: false, turnId, reason: 'answer', usage: null, ...over,
   } as TurnCompleteInput)
   await rig.clock.advance(0)
 }
@@ -93,6 +93,8 @@ test('instructions: the look lines, every tag, the word limit, and the topics al
   expect(text).toContain(`at most ${shape.maxWords} words`)
   expect(text).toContain('- Old topic')
   expect(instructions(shape, [])).not.toContain('Already flagged')
+  expect(instructions(shape, [])).not.toContain('last_reply')
+  expect(instructions(shape, [], 'It is cached like the CLI.')).toContain('<last_reply>\nIt is cached like the CLI.\n</last_reply>')
 })
 
 test('parse: NONE, JSON, junk, a made-up tag', async () => {
@@ -132,6 +134,8 @@ if (shape.turnEndMin !== null) {
     }
     expect(rig.calls.forks).toBe(1)
     expect((rig.store.get('checks') as { trigger: string }[]).map(c => c.trigger)).toEqual(['end'])
+    // The fork's prefix stops before the final reply: the check hands it over.
+    expect(rig.calls.prompts[0]).toContain('<last_reply>\nfinal answer t1\n</last_reply>')
   })
 }
 
