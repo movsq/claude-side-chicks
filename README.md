@@ -1,0 +1,130 @@
+# claude-side-chicks
+
+> **Status:** experimental. These mods use Claude Code's plugin hooks API, which is early access and can change between
+> releases. Tested on Claude Code 2.1.336.
+
+Claude Code mods that run a side check over your conversation and, when it finds something worth your attention, show
+one short note above the prompt, with a button that puts a follow-up in your prompt box. Most checks find nothing and
+show nothing.
+
+| Mod | What it flags | When it checks | Where |
+| --- | --- | --- | --- |
+| [you-should-know](you-should-know/hooks/shape.ts) | One thing you or Claude might miss: a quiet decision, an unchecked claim, a side effect, something left out | Every 6th model request, or at the end of a turn with 3+ requests | Desktop app only |
+| [are-you-sure](are-you-sure/hooks/shape.ts) | A claim Claude stated confidently that you're about to rely on, with nothing in the conversation backing it, where being wrong would cost money, usage, data or a step you can't undo | At the end of every turn | Desktop app and terminal |
+
+are-you-sure writes the note as the question you would ask, for example *"Are you sure the side check is served from the
+prompt cache like the CLI's? I don't want to burn my usage for nothing."*, and **Ask it** drops that question into the
+prompt box for you to send.
+
+you-should-know stays out of terminal sessions because the terminal already has Claude Code's built-in "You should know"
+notes; this mod brings the same idea to the desktop app.
+
+## How a check works
+
+- A check is one extra model call, a *fork*, that resends the conversation exactly as Claude last sent it, so the API
+  serves it from the prompt cache, and adds a short question at low effort. It answers `NONE` or one note in at most 50–60 words.
+- At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
+- Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
+  don't count.
+- At most one check per turn. A note clears after you send two prompts without using it.
+- If you ignore notes, the mod backs off: after two ignored notes in a row it skips 1, then 2, 4, up to 16 checks.
+  Pressing the button or **Dismiss** resets that.
+- It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
+
+## Install
+
+At the prompt of a Claude Code terminal session:
+
+```
+/plugin install you-should-know --marketplace movsq/claude-side-chicks
+/plugin install are-you-sure --marketplace movsq/claude-side-chicks
+```
+
+Answer `y` to add the marketplace, then pick a scope. User scope is listed first. From a shell instead:
+
+```bash
+claude plugin install are-you-sure --marketplace movsq/claude-side-chicks
+```
+
+In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt box, then **Plugins**, **Add marketplace**
+with `movsq/claude-side-chicks`, then **Add plugin**. A mod installed from a terminal at user scope loads in the desktop
+app too.
+
+## Usage
+
+Each mod adds a slash command named after it. With no argument it prints its status and what its checks have cost:
+
+```
+/you-should-know
+```
+
+```
+On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. /you-should-know off | on (this session) | sample
+```
+
+| Command | Effect |
+| --- | --- |
+| `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
+| `/<mod> on` | Unmutes it. |
+| `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. |
+
+When a note is up, press **1** for the action (**Explain** or **Ask it**) or **0** to dismiss, once the band has focus,
+or click the buttons.
+
+## Make your own
+
+Every mod here is the same engine plus one file, `hooks/shape.ts`, that says what to look for, when to check and what the
+button does. `template/` is the starting point. You need a clone of this repo and the `claude` CLI on your PATH.
+
+```bash
+git clone https://github.com/movsq/claude-side-chicks.git
+cd claude-side-chicks
+./new-mod doubter
+```
+
+```
+Made doubter/. Next: edit doubter/hooks/shape.ts and the description in doubter/.claude-plugin/plugin.json,
+add it to .claude-plugin/marketplace.json, then run tests/run doubter.
+```
+
+The fields in [`template/hooks/shape.ts`](template/hooks/shape.ts) are commented. The ones you'll change most:
+
+| Field | What it does |
+| --- | --- |
+| `look` | What the side check looks for and what it skips, one line each. The engine adds the rest of the prompt. |
+| `tags` | The label shown before the note, what it means (told to the model) and its colour. |
+| `maxWords`, `noteStyle` | How long the note may be and how it's written. |
+| `everyRequests`, `turnEndMin` | Check every N model requests mid-turn, and/or at turn end after N requests (`null` turns either off). |
+| `skipSurfaces` | Surfaces to stay out of, e.g. `['terminal']`. |
+| `action` | The first button's label and the text it puts in the prompt box. |
+
+Then test it and try it in a real session:
+
+```bash
+tests/run doubter
+claude --plugin-dir ./doubter
+```
+
+`tests/run` checks that the engine copy matches `template/`'s, that the names agree, that the mod is listed in
+`.claude-plugin/marketplace.json`, then runs `claude plugin validate` and the mod's 14 tests. A full run takes a few seconds. In the session, `/doubter sample` shows your sample note. A session started with `--plugin-dir` reloads the mod
+when you save a file.
+
+## Contributing
+
+The engine lives in `template/hooks/engine.tsx` and is copied into every mod, because an installed plugin only gets its
+own folder. Change it there, then:
+
+```bash
+./sync-engine
+tests/run
+```
+
+[AGENTS.md](AGENTS.md) has the layout and the constraints the plugin loader puts on the code.
+
+## Acknowledgements
+
+The rhythm and backoff of the checks follow Claude Code's built-in "You should know" mod.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
