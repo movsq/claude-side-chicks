@@ -32,6 +32,8 @@ export const shape: Shape = {
     label: 'Ask it',
     prompt: note => note.note,
   },
+  explain: null,
+  knownLabel: null,
   sample: {
     tag: 'Are you sure?',
     topic: 'sample',

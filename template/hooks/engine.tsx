@@ -17,7 +17,8 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // /<name> off mutes this session only; nothing is saved. Topics already shown are kept in $.store and listed to the fork, so a
 // note doesn't come back next turn or next session.
 
-export type Note = { tag: string; topic: string; note: string }
+// `explain`: the fork's own longer explainer (markdown), only when the shape asks for one (Shape.explain).
+export type Note = { tag: string; topic: string; note: string; explain?: string }
 
 export type Tag = {
   label: string
@@ -45,8 +46,14 @@ export type Shape = {
   turnEndMin: number | null
   // Leave sessions drawn on these surfaces alone, e.g. ['terminal'] where a built-in mod already does the job.
   skipSurfaces: string[]
-  // The band's first button (hotkey 1): its label and the text it puts in the prompt box.
+  // The button that puts a prompt in the prompt box: its label and the text (the person still sends it).
   action: { label: string; prompt: (note: Note) => string }
+  // null: no explainer. Else the fork also writes one (a bold title line, then at most maxWords words in `style`), and a button
+  // labelled `label` opens it in the band at no extra cost. The action button then shows only under the explainer.
+  explain: { label: string; maxWords: number; style: string } | null
+  // null: no such button. Else a button with this label marks the topic as understood: it is cleared, kept in $.store
+  // (`understood`, last 40) and listed to the fork as something never to flag again.
+  knownLabel: string | null
   // /<name> sample shows this note, to check the look without a fork.
   sample: Note
   // A note shown through this many typed prompts is cleared and counts as ignored.
@@ -57,6 +64,7 @@ export type Shape = {
 }
 
 const KNOWN_MAX = 40
+const EXPLAIN_MAX = 4_000
 const CHECKS_KEPT = 50
 
 type Check = {
@@ -73,6 +81,8 @@ type Check = {
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
 type State = {
   current: Note | null
+  // The person opened the explainer: the note counts as used, so when it clears after clearAfterPrompts it isn't an ignore.
+  isExpanded: boolean
   promptsSurvived: number
   // Bumped by every typed prompt: a check that finishes after a newer one was sent is stale and dropped.
   generation: number
@@ -93,6 +103,7 @@ type State = {
 
 const fresh = (): State => ({
   current: null,
+  isExpanded: false,
   promptsSurvived: 0,
   generation: 0,
   hasTyped: false,
@@ -118,7 +129,7 @@ export const skipsAfter = (shape: Shape, ignoredInARow: number) =>
 // turn.complete's answer is handed over in the prompt (after the cached prefix: only its own tokens are uncached).
 const REPLY_MAX = 24_000
 
-export const instructions = (shape: Shape, known: string[], reply = '', isHasty = false) =>
+export const instructions = (shape: Shape, known: string[], reply = '', isHasty = false, understood: string[] = []) =>
   [
     'Stop being the assistant for this one reply: you are now a side reviewer reading the conversation above. Use no tools.',
     isHasty ? 'Answer straight away, without thinking it over.' : '',
@@ -130,11 +141,22 @@ export const instructions = (shape: Shape, known: string[], reply = '', isHasty 
     "Most turns have nothing worth flagging; then reply with exactly NONE.",
     'Otherwise reply with exactly one line of JSON and nothing else:',
     `{"tag": ${shape.tags.map(t => `"${t.label}" (${t.means})`).join(' or ')}, "topic": "a 3-6 word label",`,
-    `"note": "at most ${shape.maxWords} words, ${shape.noteStyle}"}`,
-    "Write topic and note in the language the person writes in. Don't use links unless the exact URL appeared in the conversation.",
+    shape.explain === null
+      ? `"note": "at most ${shape.maxWords} words, ${shape.noteStyle}"}`
+      : `"note": "at most ${shape.maxWords} words, ${shape.noteStyle}",`,
+    shape.explain === null
+      ? ''
+      : `"explain": "markdown, newlines written as \\n: first a title in **bold** on its own line that states the takeaway in plain`
+        + ` words (a plain claim, not a question), then at most ${shape.explain.maxWords} words: ${shape.explain.style}"}`,
+    shape.explain === null
+      ? "Write topic and note in the language the person writes in. Don't use links unless the exact URL appeared in the conversation."
+      : "Write topic, note and explain in the language the person writes in. Don't use links unless the exact URL appeared in the conversation.",
     known.length === 0
       ? ''
       : `Already flagged earlier (never repeat these, even reworded):\n${known.map(t => `- ${t}`).join('\n')}`,
+    understood.length === 0
+      ? ''
+      : `The person said they already understand these (never flag them or a close variant):\n${understood.map(t => `- ${t}`).join('\n')}`,
   ].filter(line => line !== '').join('\n')
 
 export const parse = (shape: Shape, text: string): Note | null => {
@@ -144,10 +166,14 @@ export const parse = (shape: Shape, text: string): Note | null => {
   try {
     const raw: unknown = JSON.parse(json)
     if (typeof raw !== 'object' || raw === null) return null
-    const { tag, topic, note } = raw as Record<string, unknown>
+    const { tag, topic, note, explain } = raw as Record<string, unknown>
     if (typeof topic !== 'string' || typeof note !== 'string' || note.trim() === '') return null
     const known = shape.tags.find(t => t.label === tag)
-    return { tag: (known ?? shape.tags[0])?.label ?? '', topic: topic.trim(), note: note.trim() }
+    const found: Note = { tag: (known ?? shape.tags[0])?.label ?? '', topic: topic.trim(), note: note.trim() }
+    if (shape.explain !== null && typeof explain === 'string' && explain.trim() !== '') {
+      found.explain = explain.trim().slice(0, EXPLAIN_MAX)
+    }
+    return found
   } catch {
     return null
   }
@@ -157,8 +183,8 @@ const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').tri
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
-async function readKnown($: EngineInterface): Promise<string[]> {
-  const raw = await $.store.get('known').catch(() => undefined)
+async function readKnown($: EngineInterface, key: 'known' | 'understood' = 'known'): Promise<string[]> {
+  const raw = await $.store.get(key).catch(() => undefined)
   return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : []
 }
 
@@ -186,8 +212,9 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       return
     }
     const known = await readKnown($)
+    const understood = await readKnown($, 'understood')
     const isLow = !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined && lowEffortKeepsCache(st.model)
-    const prompt = instructions(shape, known, lastReply, !isLow)
+    const prompt = instructions(shape, known, lastReply, !isLow, understood)
     const reply = await $.model.fork(isLow ? { prompt, effort: 'low' } : { prompt })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
@@ -206,12 +233,13 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const outcome: Check['outcome'] =
       found === null ? 'none'
       : asOf !== st.generation || st.current !== null ? 'stale'
-      : known.some(t => norm(t) === norm(found.topic)) ? 'duplicate'
+      : [...known, ...understood].some(t => norm(t) === norm(found.topic)) ? 'duplicate'
       : 'shown'
     await log($, { at: startedAt, trigger, outcome, ms, ...tokens })
     if (outcome !== 'shown' || found === null) return
     await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
     st.current = found
+    st.isExpanded = false
     st.promptsSurvived = 0
     $.ui.invalidate('ui.render')
   } finally {
@@ -221,14 +249,33 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
 
 function clear(st: State, $: EngineInterface) {
   st.current = null
+  st.isExpanded = false
   $.ui.invalidate('ui.render')
 }
 
 // The person used the note: forget earlier ignores, as the built-in does on any answer.
 async function engaged(st: State, $: EngineInterface) {
   clear(st, $)
+  await resetBackoff($)
+}
+
+async function resetBackoff($: EngineInterface) {
   await $.store.set('ignoredInARow', 0)
   await $.store.set('skipsLeft', 0)
+}
+
+// Learn more: the explainer opens in the band; the note stays (with the action under it) and counts as used.
+async function expand(st: State, $: EngineInterface) {
+  st.isExpanded = true
+  $.ui.invalidate('ui.render')
+  await resetBackoff($)
+}
+
+// Know this already: never flag the topic again, in any session.
+async function understand(st: State, $: EngineInterface, note: Note) {
+  await engaged(st, $)
+  const list = await readKnown($, 'understood')
+  await $.store.set('understood', [...list, note.topic].slice(-KNOWN_MAX))
 }
 
 async function ignored(st: State, shape: Shape, $: EngineInterface) {
@@ -289,6 +336,7 @@ export function hooks(on: On, shape: Shape) {
     }
     if (arg === 'sample') {
       st.current = shape.sample
+      st.isExpanded = false
       st.promptsSurvived = 0
       $.ui.invalidate('ui.render')
       return { text: 'Sample note shown above the prompt.' }
@@ -303,7 +351,10 @@ export function hooks(on: On, shape: Shape) {
         st.generation += 1
         if (st.current !== null) {
           st.promptsSurvived += 1
-          if (st.promptsSurvived >= shape.clearAfterPrompts) void ignored(st, shape, $).catch(() => undefined)
+          if (st.promptsSurvived >= shape.clearAfterPrompts) {
+            if (st.isExpanded) clear(st, $)
+            else void ignored(st, shape, $).catch(() => undefined)
+          }
         }
       }
     } catch {
@@ -338,10 +389,22 @@ export function hooks(on: On, shape: Shape) {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const note = st.current
     if (note === null || st.isMuted || e.props.hasSurvey) return next(e)
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
     // Laid out like the built-in's desktop note: the tag as a coloured lead beside the wrapping text, then plain link-style
-    // buttons (hotkeys 1 and 0 once the band has focus), indented to the text.
+    // buttons (hotkeys 1, 2, … and 0 for Dismiss once the band has focus), indented to the text. Two steps when the note has an
+    // explainer: first read more / known / Dismiss, then the explainer with the action and Close; one job per button.
     const ink = (shape.tags.find(t => t.label === note.tag) ?? shape.tags[0])?.color ?? 'warning'
+    const explainer = shape.explain !== null && note.explain !== undefined ? note.explain : undefined
+    const buttons: { key: string; label: string; onPress: () => unknown }[] = []
+    if (!st.isExpanded && explainer !== undefined && shape.explain !== null) {
+      buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expand(st, $) })
+    }
+    if (!st.isExpanded && shape.knownLabel !== null) {
+      buttons.push({ key: 'known', label: shape.knownLabel, onPress: () => understand(st, $, note) })
+    }
+    if (st.isExpanded || explainer === undefined) {
+      buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, note) })
+    }
     return (
       <Box flexDirection="column" marginTop={1}>
         <Box flexDirection="row" alignItems="flex-start">
@@ -353,15 +416,22 @@ export function hooks(on: On, shape: Shape) {
           </Box>
           <Text wrap="wrap">{note.note}</Text>
         </Box>
-        <Box flexWrap="wrap" marginTop={1}>
-          <Box marginRight={3}>
-            <Button key="act" hotkey="1" plain onPress={() => act(st, shape, $, note)}>
-              {shape.action.label}
-            </Button>
+        {st.isExpanded && explainer !== undefined ? (
+          <Box marginTop={1}>
+            <Markdown key="explain" text={explainer} />
           </Box>
+        ) : null}
+        <Box flexWrap="wrap" marginTop={1}>
+          {buttons.map((b, i) => (
+            <Box key={`box-${b.key}`} marginRight={3}>
+              <Button key={b.key} hotkey={String(i + 1)} plain onPress={b.onPress}>
+                {b.label}
+              </Button>
+            </Box>
+          ))}
           <Box marginRight={3}>
             <Button key="dismiss" hotkey="0" plain dimColor role="dismiss" onPress={() => engaged(st, $)}>
-              Dismiss
+              {st.isExpanded ? 'Close' : 'Dismiss'}
             </Button>
           </Box>
         </Box>

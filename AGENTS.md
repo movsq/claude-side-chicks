@@ -74,6 +74,10 @@ surfaces, prompt box) through `claude-code/testing`.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - At most one check per turn; requests since the last check carry over between turns.
-- Backoff: after `freeIgnores` ignored notes in a row, skip 1, 2, 4 … `skipCap` checks; the action button or Dismiss resets it.
+- Backoff: after `freeIgnores` ignored notes in a row, skip 1, 2, 4 … `skipCap` checks; any button resets it (action, Dismiss,
+  the explainer, the understood button). A note whose explainer was opened clears after `clearAfterPrompts` without counting as ignored.
+- The understood button keeps the topic in `$.store` (`understood`, last 40), listed to the fork; a note on such a topic is a `duplicate`.
+- you-should-know's `look` rules borrow ideas from Claude Code's built-in You should know prompt, rewritten: never paste
+  that prompt's text into this repo (it's Anthropic's, the repo is MIT).
 - Shown topics are kept in `$.store` (`known`, last 40), listed to the fork, and a repeat is dropped as `duplicate`.
 - A check that finishes after a newer typed prompt is dropped as `stale`.

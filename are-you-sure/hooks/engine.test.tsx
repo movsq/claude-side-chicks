@@ -9,6 +9,8 @@ import { shape } from './shape'
 
 const TAG = shape.tags[0]?.label ?? ''
 const NOTE = JSON.stringify({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.' })
+const EXPLAIN = '**Effort is now medium**\n\n- Replies come faster.'
+const NOTE_X = JSON.stringify({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.', explain: EXPLAIN })
 const USAGE = { input_tokens: 16, output_tokens: 108, cache_read_input_tokens: 166_766, cache_creation_input_tokens: 283 }
 
 // Requests in a turn that make a check: mid-turn when the shape checks mid-turn, else at turn end.
@@ -299,3 +301,73 @@ test('a low-effort fork that writes more to the cache than it reads stops low ef
   await turn($, rig, 't2', N)
   expect(rig.calls.efforts).toEqual(['low', undefined])
 })
+
+test('instructions and parse: the explainer only when the shape asks for one; understood topics are listed', async () => {
+  const text = instructions(shape, [], '', false, ['Known thing'])
+  expect(text).toContain('already understand these')
+  expect(text).toContain('- Known thing')
+  expect(instructions(shape, [])).not.toContain('already understand')
+  if (shape.explain !== null) {
+    expect(text).toContain('"explain"')
+    expect(text).toContain(`at most ${shape.explain.maxWords} words: ${shape.explain.style}`)
+    expect(parse(shape, NOTE_X)?.explain).toBe(EXPLAIN)
+  } else {
+    expect(text).not.toContain('"explain"')
+    expect(parse(shape, NOTE_X)?.explain).toBe(undefined)
+  }
+})
+
+if (shape.explain !== null) {
+  const label = shape.explain.label
+  test(`${label} opens the explainer, keeps the action, resets the backoff, and the note then clears without an ignore`, async ($, on) => {
+    const rig = engine(on, NOTE_X)
+    rig.store.set('ignoredInARow', 5)
+    await turn($, rig, 't1', N)
+    const ui = await band($, SURFACE)
+    expect((await ui.find({ type: 'Box' }))?.text).not.toContain('Replies come faster.')
+    expect(await ui.find({ key: 'act' })).toBe(undefined)
+    await ui.press({ key: 'learn' })
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('Replies come faster.')
+    expect(await ui.find({ key: 'learn' })).toBe(undefined)
+    expect(await ui.find({ key: 'act' })).not.toBe(undefined)
+    expect(await ui.find({ key: 'known' })).toBe(undefined)
+    expect((await ui.find({ key: 'dismiss' }))?.text).toBe('Close')
+    await ui.unmount()
+    expect(rig.store.get('ignoredInARow')).toBe(0)
+    for (let i = 0; i < shape.clearAfterPrompts; i++) await turn($, rig, `idle${i}`, 0)
+    expect(await hasNote($)).toBe(false)
+    expect(rig.store.get('ignoredInARow')).toBe(0)
+  })
+
+  test(`no ${label} button when the fork wrote no explainer`, async ($, on) => {
+    const rig = engine(on, NOTE)
+    await turn($, rig, 't1', N)
+    const ui = await band($, SURFACE)
+    expect(await ui.find({ key: 'learn' })).toBe(undefined)
+    expect(await ui.find({ key: 'act' })).not.toBe(undefined)
+    await ui.unmount()
+  })
+}
+
+if (shape.knownLabel !== null) {
+  test(`${shape.knownLabel} hides the topic for good and tells the fork`, async ($, on) => {
+    const rig = engine(on, NOTE)
+    await turn($, rig, 't1', N)
+    const ui = await band($, SURFACE)
+    await ui.press({ key: 'known' })
+    await ui.unmount()
+    expect(await hasNote($)).toBe(false)
+    expect(rig.store.get('understood')).toEqual(['Effort lowered'])
+    await turn($, rig, 't2', N)
+    expect(rig.calls.prompts[1]).toMatch(/already understand these[^\n]*:\n- Effort lowered/)
+    expect(await hasNote($)).toBe(false)
+  })
+} else {
+  test('no understood button when the shape has none', async ($, on) => {
+    const rig = engine(on, NOTE)
+    await turn($, rig, 't1', N)
+    const ui = await band($, SURFACE)
+    expect(await ui.find({ key: 'known' })).toBe(undefined)
+    await ui.unmount()
+  })
+}

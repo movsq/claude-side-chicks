@@ -9,7 +9,7 @@ show nothing.
 
 | Mod | What it flags | When it checks | Where |
 | --- | --- | --- | --- |
-| [you-should-know](you-should-know/hooks/shape.ts) | One thing you or Claude might miss: a quiet decision, an unchecked claim, a side effect, something left out | Every 6th model request, or at the end of a turn with 3+ requests | Desktop app only |
+| [you-should-know](you-should-know/hooks/shape.ts) | One thing about the session you're likely to miss and would pay for missing: how something you rely on works, a decision Claude made in passing, a result that may be off | Every 6th model request, or at the end of a turn with 3+ requests | Desktop app only |
 | [are-you-sure](are-you-sure/hooks/shape.ts) | A claim Claude stated confidently that you're about to rely on, with nothing in the conversation backing it, where being wrong would cost money, usage, data or a step you can't undo | At the end of every turn | Desktop app and terminal |
 
 are-you-sure writes the note as the question you would ask, for example *"Are you sure the side check is served from the
@@ -82,8 +82,11 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | `/<mod> on` | Unmutes it. |
 | `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. |
 
-When a note is up, press **1** for the action (**Explain** or **Ask it**) or **0** to dismiss, once the band has focus,
-or click the buttons.
+When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the buttons.
+you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or **Dismiss** (just
+this once). **Show more** opens details the side check wrote along with the note, so they cost nothing extra, with
+**Discuss in chat** (puts a question about the note in your prompt box) and **Close** under them. are-you-sure has
+**Ask it** and **Dismiss**.
 
 ## Make your own
 
@@ -110,7 +113,9 @@ The fields in [`template/hooks/shape.ts`](template/hooks/shape.ts) are commented
 | `maxWords`, `noteStyle` | How long the note may be and how it's written. |
 | `everyRequests`, `turnEndMin` | Check every N model requests mid-turn, and/or at turn end after N requests (`null` turns either off). |
 | `skipSurfaces` | Surfaces to stay out of, e.g. `['terminal']`. |
-| `action` | The first button's label and the text it puts in the prompt box. |
+| `action` | A button's label and the text it puts in the prompt box. |
+| `explain` | `null`, or a **Show more**-style button: the side check also writes an explainer of up to `maxWords` words in `style`, shown in the band when pressed, with the `action` button under it. |
+| `knownLabel` | `null`, or the label of a button that hides the topic for good and tells later checks the person knows it. |
 
 Then test it and try it in a real session:
 
