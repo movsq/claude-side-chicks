@@ -3,8 +3,9 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // The side-chick engine: the same file in every mod of this repo (./sync-engine copies template/'s to the others, tests/run checks).
 // What a mod looks for, when it runs and what its button does is its shape.ts; this file is how.
 //
-// A side check over the conversation: one $.model.fork at low effort, as the main thread last sent it, so the API serves it from the
-// prompt cache. It answers NONE or one note; the note sits in the band above the prompt
+// A side check over the conversation: one $.model.fork, as the main thread last sent it, so the API serves it from the prompt
+// cache. At low effort only on a model that takes effort per message (lowEffortKeepsCache); elsewhere a level other than the
+// session's would write the whole conversation to the cache again, so the fork runs at the session's level and is asked for haste. It answers NONE or one note; the note sits in the band above the prompt
 // until the action button (puts a prompt in the prompt box), Dismiss, or shape.clearAfterPrompts typed prompts (counted as ignored).
 //
 // When, matched to Claude Code's built-in You should know mod: at the main loop's every shape.everyRequests-th request, at most
@@ -82,6 +83,12 @@ type State = {
   // Main-loop requests since the last check (or skip), across turns; and the turn that last had one.
   unchecked: number
   checkedTurn: string | undefined
+  // The main loop's model and effort, from its last request: decide whether the fork may ask for low effort.
+  model: string | undefined
+  hasNumericEffort: boolean
+  // A low-effort fork wrote more to the cache than it read: the model doesn't take effort per message here after all (a
+  // third-party provider, a gateway, a refusal by the API). No more low-effort forks this session.
+  lowEffortMissed: boolean
 }
 
 const fresh = (): State => ({
@@ -93,7 +100,16 @@ const fresh = (): State => ({
   isChecking: false,
   unchecked: 0,
   checkedTurn: undefined,
+  model: undefined,
+  hasNumericEffort: false,
+  lowEffortMissed: false,
 })
+
+// Models with per_turn_effort in Claude Code 2.1.336's model table: there a fork's effort is stated after its prompt, so a level
+// other than the session's still reads the cached conversation. Bedrock ids (anthropic.…, us.anthropic.…) don't match the anchor;
+// other third-party and gateway sessions are caught by lowEffortMissed.
+export const lowEffortKeepsCache = (model: string) =>
+  /^claude-(fable-5-[12]|mythos-5-2|(opus|sonnet|haiku)-5-5)(?![0-9])/.test(model)
 
 export const skipsAfter = (shape: Shape, ignoredInARow: number) =>
   ignoredInARow <= shape.freeIgnores ? 0 : Math.min(shape.skipCap, 2 ** (ignoredInARow - shape.freeIgnores - 1))
@@ -102,9 +118,10 @@ export const skipsAfter = (shape: Shape, ignoredInARow: number) =>
 // turn.complete's answer is handed over in the prompt (after the cached prefix: only its own tokens are uncached).
 const REPLY_MAX = 24_000
 
-export const instructions = (shape: Shape, known: string[], reply = '') =>
+export const instructions = (shape: Shape, known: string[], reply = '', isHasty = false) =>
   [
     'Stop being the assistant for this one reply: you are now a side reviewer reading the conversation above. Use no tools.',
+    isHasty ? 'Answer straight away, without thinking it over.' : '',
     reply.trim() === ''
       ? ''
       : "The main agent's last reply, written after the request you are reading, so it is not in the conversation above:\n"
@@ -169,7 +186,9 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       return
     }
     const known = await readKnown($)
-    const reply = await $.model.fork({ prompt: instructions(shape, known, lastReply), effort: 'low' })
+    const isLow = !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined && lowEffortKeepsCache(st.model)
+    const prompt = instructions(shape, known, lastReply, !isLow)
+    const reply = await $.model.fork(isLow ? { prompt, effort: 'low' } : { prompt })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
       await log($, { at: startedAt, trigger, outcome: 'failed', ms })
@@ -182,6 +201,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       cacheRead: num(u?.cache_read_input_tokens),
       cacheWrite: num(u?.cache_creation_input_tokens),
     }
+    if (isLow && tokens.cacheWrite > tokens.cacheRead) st.lowEffortMissed = true
     const found = parse(shape, reply.text)
     const outcome: Check['outcome'] =
       found === null ? 'none'
@@ -294,6 +314,8 @@ export function hooks(on: On, shape: Shape) {
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId === undefined) {
+      st.model = e.model
+      st.hasNumericEffort = typeof e.effort === 'number'
       st.unchecked += 1
       if (shape.everyRequests !== null && st.unchecked >= shape.everyRequests) {
         void check(st, shape, $, 'step', e.turnId).catch(() => undefined)

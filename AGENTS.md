@@ -58,7 +58,11 @@ surfaces, prompt box) through `claude-code/testing`.
   `check`, `act`, `status` … take `(st, shape, $)` explicitly.
 - No `import()` anywhere: a module holding one does not load. Files of the mod are imported with `import` declarations.
 - The fork must send the main thread's prefix unchanged (`$.model.fork` with only a prompt and `effort`) so it is served
-  from the prompt cache. Changing its system prompt or tools would make every check pay full input price.
+  from the prompt cache. Changing its system prompt or tools would make every check pay full input price. `effort: 'low'`
+  is sent only where `lowEffortKeepsCache(model)` (models with `per_turn_effort` in Claude Code's model table): elsewhere a
+  level other than the session's rewrites the conversation into a cache entry of its own, so the fork names no effort and
+  its prompt asks for haste. A low-effort fork that writes more than it reads (third-party provider, gateway) sets
+  `lowEffortMissed` for the session. Update the regex when a new model gets `per_turn_effort`.
 - A fork resends the main thread's *last request*, so it never holds that request's reply. At turn end the engine passes
   `turn.complete`'s `e.answer` in the prompt (`<last_reply>`), or every turn-end check would judge the turn without its
   final message. Mid-turn checks start at a request, before it is sent, so they lag one step behind (left as is).

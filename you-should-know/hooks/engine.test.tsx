@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, TurnCompleteInput } from 'claude-code'
 
-import { instructions, parse, skipsAfter } from './engine'
+import { instructions, lowEffortKeepsCache, parse, skipsAfter } from './engine'
 import { shape } from './shape'
 
 // The engine's tests, run against this folder's shape: the same file in every mod (./sync-engine, tests/run).
@@ -19,7 +19,7 @@ const SURFACE = SURFACES[0] ?? 'desktop'
 
 // Stands in for the engine: prompts, requests and turns pass through, the fork answers `reply`, the store is a Map.
 const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
-  const calls = { forks: 0, prompts: [] as string[], filled: [] as string[] }
+  const calls = { forks: 0, prompts: [] as string[], efforts: [] as (string | undefined)[], filled: [] as string[], usage: USAGE }
   const store = new Map<string, unknown>()
   on('prompt.submit', (_, e) => ({ text: e.text }) as never)
   on('turn.complete', (_, e) => ({ text: e.answer }) as never)
@@ -30,7 +30,8 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
   on('model.fork', (_, e) => {
     calls.forks += 1
     calls.prompts.push(e.prompt)
-    return { value: { isAnswered: true, text: reply, usage: USAGE } } as never
+    calls.efforts.push(e.effort)
+    return { value: { isAnswered: true, text: reply, usage: calls.usage } } as never
   })
   on('store.get', (_, e) => ({ value: store.get(e.key) }) as never)
   on('store.set', (_, e) => {
@@ -52,10 +53,14 @@ const cmd = (args: string) => ({ command: shape.name, args, origin: { kind: 'com
 const typed = { wait: false, origin: { kind: 'composer' } } as const
 
 // One typed prompt, then a turn of `requests` model requests; settles the unawaited checks after each request and at the end.
-async function turn($: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {}) {
+// `step` names the main loop's model and effort on every request (default: a model that takes effort per message).
+async function turn(
+  $: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {},
+  step: { model?: string; effort?: 'high' | number } = {},
+) {
   await $.prompt.submit({ text: `prompt ${turnId}`, ...typed })
   for (let index = 0; index < requests; index++) {
-    for await (const _ of $.turn.step({ turnId, index, model: 'm', messageCount: index + 1 })) {
+    for await (const _ of $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: index + 1, ...step })) {
       // no chunks
     }
     await rig.clock.advance(0)
@@ -264,4 +269,33 @@ test('/<name> sample shows the sample note without a fork', async ($, on) => {
   expect((await ui.find({ type: 'Box' }))?.text).toContain(shape.sample.note)
   await ui.unmount()
   expect(rig.calls.forks).toBe(0)
+})
+
+test('low effort only on models that take effort per message', () => {
+  for (const m of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+    expect(lowEffortKeepsCache(m)).toBe(true)
+  }
+  for (const m of ['claude-fable-5', 'claude-mythos-5-1', 'claude-opus-5', 'claude-sonnet-4-6', 'claude-opus-5-50', 'us.anthropic.claude-opus-5-5-v1:0']) {
+    expect(lowEffortKeepsCache(m)).toBe(false)
+  }
+})
+
+test('the fork asks for low effort on a per-message model, else runs at the session level and asks for haste', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  await turn($, rig, 't1', N)
+  expect(rig.calls.efforts).toEqual(['low'])
+  expect(rig.calls.prompts[0]).not.toContain('without thinking it over')
+  await turn($, rig, 't2', N, {}, { model: 'claude-opus-5' })
+  expect(rig.calls.efforts).toEqual(['low', undefined])
+  expect(rig.calls.prompts[1]).toContain('without thinking it over')
+  await turn($, rig, 't3', N, {}, { effort: 7 })
+  expect(rig.calls.efforts).toEqual(['low', undefined, undefined])
+})
+
+test('a low-effort fork that writes more to the cache than it reads stops low effort for the session', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  rig.calls.usage = { ...USAGE, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 150_000 }
+  await turn($, rig, 't1', N)
+  await turn($, rig, 't2', N)
+  expect(rig.calls.efforts).toEqual(['low', undefined])
 })
