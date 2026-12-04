@@ -1,0 +1,8 @@
+{
+  "name": "claude-side-chicks",
+  "owner": { "name": "movsq" },
+  "plugins": [
+    { "name": "you-should-know", "source": "./you-should-know" },
+    { "name": "are-you-sure", "source": "./are-you-sure" }
+  ]
+}

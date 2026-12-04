@@ -1,0 +1,263 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
+import type { On, TurnCompleteInput } from 'claude-code'
+
+import { instructions, parse, skipsAfter } from './engine'
+import { shape } from './shape'
+
+// The engine's tests, run against this folder's shape: the same file in every mod (./sync-engine, tests/run).
+
+const TAG = shape.tags[0]?.label ?? ''
+const NOTE = JSON.stringify({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.' })
+const USAGE = { input_tokens: 16, output_tokens: 108, cache_read_input_tokens: 166_766, cache_creation_input_tokens: 283 }
+
+// Requests in a turn that make a check: mid-turn when the shape checks mid-turn, else at turn end.
+const N = shape.everyRequests ?? shape.turnEndMin ?? 1
+const TRIGGER = shape.everyRequests !== null ? 'step' : 'end'
+const SURFACES = (['desktop', 'terminal'] as const).filter(s => !shape.skipSurfaces.includes(s))
+const SURFACE = SURFACES[0] ?? 'desktop'
+
+// Stands in for the engine: prompts, requests and turns pass through, the fork answers `reply`, the store is a Map.
+const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
+  const calls = { forks: 0, prompts: [] as string[], filled: [] as string[] }
+  const store = new Map<string, unknown>()
+  on('prompt.submit', (_, e) => ({ text: e.text }) as never)
+  on('turn.complete', (_, e) => ({ text: e.answer }) as never)
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
+  })
+  on('session.surfaces', () => ({ value: surfaces }) as never)
+  on('model.fork', (_, e) => {
+    calls.forks += 1
+    calls.prompts.push(e.prompt)
+    return { value: { isAnswered: true, text: reply, usage: USAGE } } as never
+  })
+  on('store.get', (_, e) => ({ value: store.get(e.key) }) as never)
+  on('store.set', (_, e) => {
+    store.set(e.key, e.value)
+    return { value: undefined } as never
+  })
+  on('prompt.read', () => ({ value: { text: '', cursor: 0 } }) as never)
+  on('prompt.fill', (_, e) => {
+    calls.filled.push(e.text)
+    return { isFilled: true } as never
+  })
+  return { calls, store, clock: mock.clock(on, { now: 0 }) }
+}
+
+type Rig = ReturnType<typeof engine>
+
+const cmd = (args: string) => ({ command: shape.name, args, origin: { kind: 'composer' } }) as never
+
+const typed = { wait: false, origin: { kind: 'composer' } } as const
+
+// One typed prompt, then a turn of `requests` model requests; settles the unawaited checks after each request and at the end.
+async function turn($: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {}) {
+  await $.prompt.submit({ text: `prompt ${turnId}`, ...typed })
+  for (let index = 0; index < requests; index++) {
+    for await (const _ of $.turn.step({ turnId, index, model: 'm', messageCount: index + 1 })) {
+      // no chunks
+    }
+    await rig.clock.advance(0)
+  }
+  await $.turn.complete({
+    answer: 'done', durationMs: 10, isAborted: false, turnId, reason: 'answer', usage: null, ...over,
+  } as TurnCompleteInput)
+  await rig.clock.advance(0)
+}
+
+const band = ($: Engine, surface: 'terminal' | 'desktop') =>
+  $.ui.mount({ plugin: shape.name, surface, component: 'AbovePrompt', props: { hasSurvey: false } } as never)
+
+const hasNote = async ($: Engine) => {
+  const ui = await band($, SURFACE)
+  const shown = (await ui.find({ type: 'Button' })) !== undefined
+  await ui.unmount()
+  return shown
+}
+
+const outcomes = (rig: Rig) => (rig.store.get('checks') as { outcome: string }[]).map(c => c.outcome)
+
+test('shape: name, tags and limits make sense', async () => {
+  expect(shape.name).toMatch(/^[a-z0-9-]{1,64}$/)
+  expect(shape.tags.length).toBeGreaterThan(0)
+  expect(shape.everyRequests !== null || shape.turnEndMin !== null).toBe(true)
+  expect(shape.clearAfterPrompts).toBeGreaterThan(0)
+  expect(shape.action.prompt(shape.sample).trim()).not.toBe('')
+})
+
+test('instructions: the look lines, every tag, the word limit, and the topics already shown', async () => {
+  const text = instructions(shape, ['Old topic'])
+  for (const line of shape.look) expect(text).toContain(line)
+  for (const tag of shape.tags) expect(text).toContain(`"${tag.label}" (${tag.means})`)
+  expect(text).toContain(`at most ${shape.maxWords} words`)
+  expect(text).toContain('- Old topic')
+  expect(instructions(shape, [])).not.toContain('Already flagged')
+})
+
+test('parse: NONE, JSON, junk, a made-up tag', async () => {
+  expect(parse(shape, 'NONE')).toBe(null)
+  expect(parse(shape, 'none.')).toBe(null)
+  expect(parse(shape, 'not json at all')).toBe(null)
+  expect(parse(shape, `{"tag":"${TAG}","topic":"x"}`)).toBe(null)
+  expect(parse(shape, `Sure: ${NOTE}`)).toEqual({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.' })
+  expect(parse(shape, '{"tag":"odd","topic":"t","note":"n"}')?.tag).toBe(TAG)
+})
+
+test("backoff matches the built-in's: two ignores free, then 1, 2, 4 … up to 16 skips", async () => {
+  const s = { ...shape, freeIgnores: 2, skipCap: 16 }
+  expect([1, 2, 3, 4, 5, 6, 7, 8, 12].map(n => skipsAfter(s, n))).toEqual([0, 0, 1, 2, 4, 8, 16, 16, 16])
+})
+
+test('a check fires on schedule, at most once per turn, and logs its tokens', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  await turn($, rig, 't1', 2 * N + 1)
+  expect(rig.calls.forks).toBe(1)
+  expect(rig.calls.prompts[0]).toContain(shape.look[0] ?? '')
+  const log = rig.store.get('checks') as { trigger: string; outcome: string; cacheRead: number }[]
+  expect(log).toEqual([expect.objectContaining({ trigger: TRIGGER, outcome: 'none', cacheRead: 166_766 })])
+})
+
+if (shape.turnEndMin !== null) {
+  const min = shape.turnEndMin
+  test('turn end: checked once enough requests ran since the last check; short turns carry over', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    const short = Math.min(min, shape.everyRequests ?? Infinity) - 1
+    if (min > 1) {
+      await turn($, rig, 't0', Math.min(min - 1, short))
+      expect(rig.calls.forks).toBe(0)
+      await turn($, rig, 't1', 1)
+    } else {
+      await turn($, rig, 't1', 1)
+    }
+    expect(rig.calls.forks).toBe(1)
+    expect((rig.store.get('checks') as { trigger: string }[]).map(c => c.trigger)).toEqual(['end'])
+  })
+}
+
+for (const surface of SURFACES) {
+  test(`band drawn on ${surface}: the note shows; the action fills the prompt box; the topic never comes back`, async ($, on) => {
+    const rig = engine(on, NOTE, [surface])
+    await turn($, rig, 't1', N)
+    const ui = await band($, surface)
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('We set effort to medium.')
+    expect((await ui.find({ type: 'Box' }))?.text).toContain(TAG)
+    await ui.press({ key: 'act' })
+    expect(rig.calls.filled[0]).toBe(
+      shape.action.prompt({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.' }),
+    )
+    expect(await ui.find({ type: 'Button' })).toBe(undefined)
+    await ui.unmount()
+
+    await turn($, rig, 't2', N)
+    expect(rig.calls.forks).toBe(2)
+    expect(await hasNote($)).toBe(false)
+    expect(outcomes(rig)).toEqual(['shown', 'duplicate'])
+  })
+}
+
+test('an ignored note clears after clearAfterPrompts typed prompts; ignores past freeIgnores skip the next check', async ($, on) => {
+  const rig = engine(on, NOTE)
+  rig.store.set('ignoredInARow', shape.freeIgnores)
+  await turn($, rig, 't1', N)
+  expect(await hasNote($)).toBe(true)
+  for (let i = 1; i < shape.clearAfterPrompts; i++) {
+    await turn($, rig, `idle${i}`, 0)
+    expect(await hasNote($)).toBe(true)
+  }
+  await turn($, rig, 'last', 0)
+  expect(await hasNote($)).toBe(false)
+  expect(rig.store.get('ignoredInARow')).toBe(shape.freeIgnores + 1)
+  expect(rig.store.get('skipsLeft')).toBe(1)
+
+  await turn($, rig, 't4', N)
+  expect(rig.calls.forks).toBe(1)
+  expect(rig.store.get('skipsLeft')).toBe(0)
+  expect(outcomes(rig)).toEqual(['shown', 'skipped'])
+})
+
+test('Dismiss resets the backoff', async ($, on) => {
+  const rig = engine(on, NOTE)
+  rig.store.set('ignoredInARow', 5)
+  await turn($, rig, 't1', N)
+  const ui = await band($, SURFACE)
+  await ui.press({ key: 'dismiss' })
+  await ui.unmount()
+  expect(rig.store.get('ignoredInARow')).toBe(0)
+  expect(await hasNote($)).toBe(false)
+})
+
+for (const surface of shape.skipSurfaces) {
+  test(`a session drawn on ${surface} is left alone`, async ($, on) => {
+    const rig = engine(on, NOTE, [surface, 'desktop'])
+    await turn($, rig, 't1', 2 * N + 1)
+    expect(rig.calls.forks).toBe(0)
+  })
+}
+
+test('nobody typed: no checks (background and scheduled turns)', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await $.prompt.submit({ text: 'from a task', wait: false, origin: { kind: 'task-notification' } })
+  for (let index = 0; index < 2 * N + 1; index++) {
+    for await (const _ of $.turn.step({ turnId: 't1', index, model: 'm', messageCount: 1 })) {
+      // no chunks
+    }
+    await rig.clock.advance(0)
+  }
+  await $.turn.complete({
+    answer: 'done', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer',
+  } as TurnCompleteInput)
+  await rig.clock.advance(0)
+  expect(rig.calls.forks).toBe(0)
+})
+
+test('aborted turns and subagent requests are not checked or counted', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  if (shape.everyRequests === null || shape.everyRequests > 1) {
+    await turn($, rig, 't1', Math.max(1, Math.min(N, (shape.everyRequests ?? Infinity) - 1)), { isAborted: true, reason: 'aborted' })
+    expect(rig.calls.forks).toBe(0)
+  }
+  await $.prompt.submit({ text: 'x', ...typed })
+  for (let index = 0; index < 2 * N + 1; index++) {
+    for await (const _ of $.turn.step({ turnId: 'sub', index, model: 'm', messageCount: 1, agentId: 'a1' })) {
+      // no chunks
+    }
+    await rig.clock.advance(0)
+  }
+  await $.turn.complete({
+    answer: 'done', durationMs: 10, isAborted: false, turnId: 'sub', reason: 'answer', agentId: 'a1',
+  } as TurnCompleteInput)
+  await rig.clock.advance(0)
+  expect(rig.calls.forks).toBe(0)
+})
+
+test('/<name> off mutes this session only, saving nothing; status sums the tokens', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  on('command.run', () => ({ text: '' }) as never)
+  await turn($, rig, 't1', N)
+  expect(rig.calls.forks).toBe(1)
+
+  expect((await $.command.run(cmd('off'))).text).toContain('Muted in this session')
+  await turn($, rig, 't2', 2 * N + 1)
+  expect(rig.calls.forks).toBe(1)
+  expect((await $.command.run(cmd(''))).text).toContain('Muted in this session.')
+
+  await $.command.run(cmd('on'))
+  await turn($, rig, 't3', N)
+  expect(rig.calls.forks).toBe(2)
+
+  const text = (await $.command.run(cmd(''))).text ?? ''
+  expect(text).toContain('On. Last 2 checks')
+  expect(text).toContain('334k cache read')
+  expect(text).toContain(`/${shape.name} off`)
+})
+
+test('/<name> sample shows the sample note without a fork', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  on('command.run', () => ({ text: '' }) as never)
+  await $.command.run(cmd('sample'))
+  const ui = await band($, SURFACE)
+  expect((await ui.find({ type: 'Box' }))?.text).toContain(shape.sample.note)
+  await ui.unmount()
+  expect(rig.calls.forks).toBe(0)
+})

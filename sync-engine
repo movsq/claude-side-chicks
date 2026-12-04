@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Copy template/'s engine (and its tests) to every mod, after changing it there.
+set -euo pipefail
+cd "$(dirname "$0")"
+for shape in */hooks/shape.ts; do
+  dir=${shape%/hooks/shape.ts}
+  [[ $dir == template ]] && continue
+  cp template/hooks/engine.tsx template/hooks/engine.test.tsx "$dir/hooks/"
+  echo "synced $dir"
+done

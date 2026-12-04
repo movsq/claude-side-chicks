@@ -1,0 +1,44 @@
+import type { Shape } from './engine'
+
+// are-you-sure: when Claude states something confidently that you are about to rely on, and nothing in the conversation backs
+// it, this puts the doubting question in front of you ("Are you sure the fork is cached like the CLI's? I don't want to burn
+// usage for nothing"), with a button that drops it into the prompt box. Checked once per turn, at its end, where the claim is.
+// The engine and what each field means: engine.tsx (Shape) and template/hooks/shape.ts.
+
+export const shape: Shape = {
+  name: 'are-you-sure',
+  about: 'are-you-sure doubts',
+
+  look: [
+    "Look at what the main agent told the person in its recent replies. Find ONE claim the person is likely to act on or rely on",
+    'that the agent stated with more confidence than the conversation backs: nothing above shows it (no command output, file,',
+    'test, doc or source), the agent assumed it, recalled it from memory, or carried it over from a similar case ("works just',
+    'like X", "is cached", "is safe to delete", "costs nothing", "is the default", "is already handled").',
+    'Pick it only when being wrong would cost something real: money or usage limits, lost data or work, security, a step that is',
+    'hard to undo, or a lot of wasted time.',
+    'Skip: claims the agent checked (something above shows it), claims the person already questioned, statements the agent itself',
+    'marked as unsure, cheap-to-fix or low-stakes things, and matters of taste.',
+  ],
+  tags: [{ label: 'Are you sure?', means: 'a confident claim worth doubting', color: 'warning' }],
+  maxWords: 50,
+  noteStyle:
+    'the question itself, as the person would ask the agent: name the claim, say what being wrong would cost, and ask it to check before we rely on it',
+
+  everyRequests: null,
+  turnEndMin: 1,
+  skipSurfaces: [],
+
+  action: {
+    label: 'Ask it',
+    prompt: note => note.note,
+  },
+  sample: {
+    tag: 'Are you sure?',
+    topic: 'sample',
+    note: "Are you sure the side check is served from the prompt cache like the CLI's? I don't want to burn my usage for nothing. Check before we rely on it.",
+  },
+
+  clearAfterPrompts: 2,
+  freeIgnores: 2,
+  skipCap: 16,
+}

@@ -1,0 +1,42 @@
+import type { Shape } from './engine'
+
+// The part of the mod you shape. Start a new mod with `./new-mod <name>` at the repo root (it copies template/ and sets the
+// name), then edit this file. engine.tsx is shared by every mod: leave it alone, or change template/'s and run ./sync-engine.
+//
+// The fork reads the whole conversation as Claude last sent it, at low effort, and answers NONE or one note. What it sees,
+// in order: the engine's opening ("you are now a side reviewer … use no tools"), your `look` lines, the NONE rule, the JSON
+// format built from `tags`, `maxWords` and `noteStyle`, and the topics it already flagged.
+
+export const shape: Shape = {
+  // Must match `name` in .claude-plugin/plugin.json. Also the slash command: /template.
+  name: 'template',
+  about: 'template side notes',
+
+  // What to look for and what to skip. Be concrete: name the kinds of things worth a note, and what isn't.
+  look: [
+    'Decide whether there is ONE thing the person should know right now that they or the main agent might miss.',
+    'Skip anything the conversation already discusses, style nits and generic advice.',
+  ],
+
+  // The label shown in the band before the note, what it means (told to the fork) and its colour. One tag is fine.
+  // Colours: 'warning', 'suggestion', 'claude', 'success', 'error', 'remember', 'permission', 'planMode', … (ThemeKey).
+  tags: [{ label: 'Side note', means: 'anything worth a look', color: 'suggestion' }],
+  maxWords: 60,
+  noteStyle: 'plain and concrete',
+
+  // When it checks. Each check is one fork: mostly a cache read of the conversation, a few hundred tokens out.
+  everyRequests: 6, // mid-turn, at every 6th model request (null = never mid-turn)
+  turnEndMin: 3, // at turn end, when 3+ requests ran since the last check (null = never at turn end)
+  skipSurfaces: [], // e.g. ['terminal'] to stay out of terminal sessions
+
+  // The first button: what it puts in the prompt box (the person still sends it).
+  action: {
+    label: 'Explain',
+    prompt: note => `Tell me more about this side note, and whether we should act on it: "${note.note}"`,
+  },
+  sample: { tag: 'Side note', topic: 'sample', note: 'This is a sample note, to check the look. Real ones come from the fork.' },
+
+  clearAfterPrompts: 2,
+  freeIgnores: 2,
+  skipCap: 16,
+}

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Start a new side-chick mod: copies template/ to <name>/ and sets the name. Then shape <name>/hooks/shape.ts.
+set -euo pipefail
+cd "$(dirname "$0")"
+name=${1:-}
+if [[ ! $name =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
+  echo "usage: ./new-mod <name>   (lowercase letters, digits and hyphens: it is also the slash command)" >&2
+  exit 2
+fi
+if [[ -e $name ]]; then
+  echo "new-mod: $name/ already exists" >&2
+  exit 1
+fi
+mkdir "$name"
+tar -C template --exclude=./.claude-plugin/types -cf - . | tar -C "$name" -xf -
+sed -i "s/\"name\": \"template\"/\"name\": \"$name\"/; s/\"description\": \"[^\"]*\"/\"description\": \"TODO: one line on what $name flags\"/" \
+  "$name/.claude-plugin/plugin.json"
+sed -i "s/name: 'template'/name: '$name'/; s/about: 'template side notes'/about: '$name side notes'/; s#slash command: /template#slash command: /$name#" \
+  "$name/hooks/shape.ts"
+echo "Made $name/. Next: edit $name/hooks/shape.ts and the description in $name/.claude-plugin/plugin.json,"
+echo "add it to .claude-plugin/marketplace.json, then run tests/run $name."

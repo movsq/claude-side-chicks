@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Checks every mod (or the ones named): the engine matches template/'s, names agree, `claude plugin validate`, `claude plugin test`.
+# Needs the `claude` CLI on PATH. Runs nothing live: the tests stand in for the engine.
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 2
+fail=0
+note() { echo "FAIL $*"; fail=1; }
+mods=("$@")
+if ((${#mods[@]} == 0)); then
+  for shape in */hooks/shape.ts; do mods+=("${shape%/hooks/shape.ts}"); done
+fi
+for mod in "${mods[@]}"; do
+  echo "== $mod"
+  for f in engine.tsx engine.test.tsx; do
+    cmp -s "template/hooks/$f" "$mod/hooks/$f" || note "$mod/hooks/$f differs from template/'s (run ./sync-engine)"
+  done
+  manifest=$(command grep -o '"name": *"[^"]*"' "$mod/.claude-plugin/plugin.json" | head -1 | sed 's/.*"\([^"]*\)"$/\1/')
+  [[ $manifest == "$mod" ]] || note "$mod: plugin.json name is '$manifest', not the folder's"
+  command grep -q "name: '$mod'," "$mod/hooks/shape.ts" || note "$mod: shape.ts name isn't '$mod'"
+  if [[ $mod != template ]]; then
+    command grep -q "\"source\": \"./$mod\"" .claude-plugin/marketplace.json || note "$mod isn't in .claude-plugin/marketplace.json"
+  fi
+  out=$(claude plugin validate "$mod" 2>&1) || { echo "$out"; note "$mod: claude plugin validate"; }
+  if command grep -q 'error TS' <<<"$out"; then command grep 'error TS' <<<"$out"; note "$mod: type errors"; fi
+  out=$(claude plugin test "$mod" 2>&1) || { echo "$out"; note "$mod: claude plugin test"; }
+  command grep -E '^ *[0-9]+ (pass|fail)' <<<"$out" | tr '\n' ' '; echo
+done
+((fail == 0)) && echo "all good" || echo "FAILED"
+exit "$fail"
