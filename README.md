@@ -60,9 +60,9 @@ Answer `y` to add the marketplace, then pick a scope. User scope is listed first
 claude plugin install are-you-sure --marketplace movsq/claude-side-chicks
 ```
 
-In the desktop app, where `/plugin` doesn't run: click **+** next to the prompt box, then **Plugins**, **Add marketplace**
-with `movsq/claude-side-chicks`, then **Add plugin**. A mod installed from a terminal at user scope loads in the desktop
-app too.
+The desktop app has no `/plugin` command; use its menu instead: click **+** next to the prompt box, then **Plugins**,
+**Add marketplace** with `movsq/claude-side-chicks`, then **Add plugin**. A mod installed from a terminal at user scope
+also loads in the desktop app.
 
 ## Usage
 
