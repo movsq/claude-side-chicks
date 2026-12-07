@@ -87,9 +87,11 @@ surfaces, prompt box) through `claude-code/testing`.
   turn end tries again. Turn end, any of: `turnEndMin` since the last check, `turnEndMin` in the turn itself (a mid-turn fork
   never sees the final reply), or `minGapMinutes` since the last check with anything unchecked (leftovers of short turns; no
   last check yet: the counts decide). A turn end that finds a check running (`pendingEnd`) decides once it's done.
-  you-should-know: 12 mid-turn, 6 at turn end, 10 minutes (keep `everyRequests` above `turnEndMin`, or short turns pay for two
-  checks). Counts chosen 2026-12-07 from 496 of the owner's turns: median 3 requests, but the long ones run 30–40 minutes on
-  15–85 requests. The turn-end rules and the clock without in-turn gaps: the owner's call, 2026-12-07.
+  you-should-know: 18 mid-turn, 12 at turn end, 10 minutes (keep `everyRequests` above `turnEndMin`, or a turn of exactly
+  `everyRequests` gets a mid-turn and an end check back to back). Raised from 12 / 6 on 2026-12-07: replayed on the owner's
+  transcripts (dotware + sway-autotile, my-dots), 12 / 6 ran ~11 checks per active hour, 18 / 12 ~7.5–8 (the rules before
+  that day's turn-end changes: ~6). Most turns are 1–5 requests; 30+ is 3–4%. The turn-end rules and the clock without
+  in-turn gaps: the owner's call, 2026-12-07.
 - Time inside a request can't be staged in the tests: `mock.clock`'s `advance` and `settle` wait, in real time, for a hook still
   running (a stub request that sleeps or awaits costs ~0.5–1 s each), and a test may not answer `clock.now` beside it. So the
   clock's in-request part is unpinned; the gaps it drops and the time between turns are pinned.

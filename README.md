@@ -9,7 +9,7 @@ show nothing.
 
 | Mod | What it flags | When it checks | Where |
 | --- | --- | --- | --- |
-| [you-should-know](you-should-know/hooks/shape.ts) | One thing about the session you're likely to miss and would pay for missing: how something you rely on works, a decision Claude made in passing, a result that may be off | Mid-turn after 12+ model requests, at most every 10 minutes; at the end of a turn that ran 6+, or after 6+ built up, or 10 minutes after the last check | Desktop app only |
+| [you-should-know](you-should-know/hooks/shape.ts) | One thing about the session you're likely to miss and would pay for missing: how something you rely on works, a decision Claude made in passing, a result that may be off | Mid-turn after 18+ model requests, at most every 10 minutes; at the end of a turn that ran 12+, or after 12+ built up, or 10 minutes after the last check | Desktop app only |
 | [are-you-sure](are-you-sure/hooks/shape.ts) | A claim Claude stated confidently that you're about to rely on, with nothing in the conversation backing it, where being wrong would cost money, usage, data or a step you can't undo | At the end of every turn | Desktop app and terminal |
 
 are-you-sure writes the note as the question you would ask, for example *"Are you sure the side check is served from the
