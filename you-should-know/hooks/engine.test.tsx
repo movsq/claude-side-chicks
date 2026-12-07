@@ -78,8 +78,6 @@ async function turn(
 const band = ($: Engine, surface: 'terminal' | 'desktop', hasSurvey = false) =>
   $.ui.mount({ plugin: shape.name, surface, component: 'AbovePrompt', props: { hasSurvey } } as never)
 
-// The band yields the whole row while a survey holds it; the note is kept and comes back after.
-
 const hasNote = async ($: Engine) => {
   const ui = await band($, SURFACE)
   const shown = (await ui.find({ type: 'Button' })) !== undefined
@@ -367,6 +365,10 @@ test('every note a fork writes is logged, shown or not, and /<name> notes reads 
 
   const text = (await $.command.run(cmd('notes'))).text ?? ''
   expect(text).toContain('2 of 2 notes kept')
+  // Local time, not UTC.
+  const d = new Date((rig.store.get('notes') as { at: number }[])[0]?.at ?? 0)
+  const two = (n: number) => String(n).padStart(2, '0')
+  expect(text).toContain(`${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`)
   expect(text).toContain('· Effort lowered')
   expect(text).toContain('We set effort to medium.')
   expect(text).toContain('never shown (duplicate)')
@@ -380,6 +382,69 @@ test('a survey holding the band hides the note, which is still there once it goe
   expect(await ui.find({ type: 'Box' })).toBe(undefined)
   await ui.unmount()
   expect(await hasNote($)).toBe(true)
+})
+
+test("the fork gets the person's last typed messages as its language sample, slash commands left out", async ($, on) => {
+  const rig = engine(on, 'NONE')
+  await turn($, rig, 't1', N)
+  expect(rig.calls.prompts[0]).toContain('<their_messages>\nprompt t1\n</their_messages>')
+  await $.prompt.submit({ text: '/you-should-know sample', ...typed })
+  await turn($, rig, 't2', N)
+  expect(rig.calls.prompts[1]).toContain('<their_messages>\nprompt t1\nprompt t2\n</their_messages>')
+  expect(rig.calls.prompts[1]).not.toContain('/you-should-know sample')
+  // Without any, the instruction alone.
+  expect(instructions(shape, [])).not.toContain('<their_messages>')
+  expect(instructions(shape, [], '', false, [], ['ahoj, jak to jde'])).toContain('<their_messages>\nahoj, jak to jde\n</their_messages>')
+})
+
+test('a sample is inert: no button on it touches understood, the backoff or the log', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  on('command.run', () => ({ text: '' }) as never)
+  rig.store.set('ignoredInARow', 5)
+  // I know this, where the shape has it.
+  await $.command.run(cmd('sample'))
+  let ui = await band($, SURFACE)
+  await ui.press({ key: (await ui.find({ key: 'known' })) !== undefined ? 'known' : 'dismiss' })
+  await ui.unmount()
+  // The explainer, where the sample has one, then the action.
+  await $.command.run(cmd('sample'))
+  ui = await band($, SURFACE)
+  if ((await ui.find({ key: 'learn' })) !== undefined) await ui.press({ key: 'learn' })
+  await ui.press({ key: 'act' })
+  await ui.unmount()
+  expect(await hasNote($)).toBe(false)
+  expect(rig.calls.filled.length).toBe(1)
+  expect(rig.store.get('understood')).toBe(undefined)
+  expect(rig.store.get('ignoredInARow')).toBe(5)
+  expect(rig.store.get('notes')).toBe(undefined)
+})
+
+// What this pins: after Next note, Dismiss takes the note on screen and marks that note's own log entry, the other stays. What it
+// can't stage: a press landing on a drawing older than the last Next note, which is why handlers take the note they were drawn
+// with — ui.press always presses the current drawing (an index-based Dismiss passes this test too, checked).
+test('after Next note, Dismiss takes the note on screen and marks its own entry', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await turn($, rig, 't1', N)
+  rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Second thing', note: 'A newer note arrived.' })
+  await turn($, rig, 't2', N)
+  const first = await band($, SURFACE)
+  const other = await band($, SURFACE)
+  await other.press({ key: 'next' })
+  await other.unmount()
+  const drawn = (await first.find({ type: 'Box' }))?.text ?? ''
+  await first.press({ key: 'dismiss' })
+  await first.unmount()
+  const left = await band($, SURFACE)
+  const leftText = (await left.find({ type: 'Box' }))?.text ?? ''
+  await left.unmount()
+  const [gone, kept] = drawn.includes('We set effort to medium.')
+    ? ['We set effort to medium.', 'A newer note arrived.']
+    : ['A newer note arrived.', 'We set effort to medium.']
+  expect(leftText).toContain(kept)
+  expect(leftText).not.toContain(gone)
+  const did = (rig.store.get('notes') as { note: { note: string }; did?: string[] }[]).map(e => [e.note.note, e.did])
+  expect(did).toContainEqual([gone, ['Dismiss']])
+  expect(did).toContainEqual([kept, undefined])
 })
 
 test('low effort only on models that take effort per message', () => {

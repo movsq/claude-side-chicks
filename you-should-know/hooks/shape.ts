@@ -66,7 +66,7 @@ export const shape: Shape = {
     note: 'This is a sample note. Real ones flag something about the session you are likely to miss, in at most 35 words.',
     explain:
       '**Show more opens details the side check already wrote**\n\n- It costs nothing extra: they came with the note.'
-      + '\n- **Discuss in chat** puts a question about the note in your prompt box.\n- **Close** hides the note.'
+      + '\n- **Discuss in chat** puts a question about the note, with these details, in your prompt box.\n- **Close** hides the note.'
       + ' **I know this**, on the first screen, hides the topic for good.',
   },
 

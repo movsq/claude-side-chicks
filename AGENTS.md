@@ -67,6 +67,10 @@ surfaces, prompt box) through `claude-code/testing`.
 - A fork resends the main thread's *last request*, so it never holds that request's reply. At turn end the engine passes
   `turn.complete`'s `e.answer` in the prompt (`<last_reply>`), or every turn-end check would judge the turn without its
   final message. Mid-turn checks start at a request, before it is sent, so they lag one step behind (left as is).
+- The fork's language comes from the person's own words: the last three typed messages (no slash commands, 400 characters at
+  most) go into its prompt as `<their_messages>`. Instructions alone failed twice: "the language the person writes in", then
+  "not the language of files, memory, names or tool output". In an English session full of Czech tool output and a Czech
+  `MEMORY.md`, the hasty fork still wrote Czech.
 - `turn.step` hooks are async generators (`async function* (…) { return yield* next(e) }`), the only form that loads there.
 - Never hold up the person's prompt: the `prompt.submit` hook swallows its own errors, and checks run unawaited (`void … .catch`).
 
@@ -86,21 +90,27 @@ surfaces, prompt box) through `claude-code/testing`.
 - **The desktop app's next-step box takes the band's row, and no plugin can get it back.** That box (reply buttons, drawn under
   a reply once the turn ends) leaves the note off screen until the next prompt, when the app composes the band again and the
   note returns by itself. Measured 2026-12-07 by writing the band's props to `$.store`: while the box is open the engine still
-  asks us to draw, with `hasSurvey` false (0 of 22 draws), `isCollapsed` undefined and `maxRows` 12, and a draw follows every
-  `$.ui.invalidate('ui.render')` within 2 ms — the app mounts none of them. Tried and reverted: an invalidate at
+  asks us to draw, with `hasSurvey` false (0 of 22 draws), `isCollapsed` undefined and `maxRows` 12, and a draw followed each
+  logged `$.ui.invalidate('ui.render')` within 2 ms (two of three; the log ended at the third). The app mounted none of them.
+  Tried and reverted: an invalidate at
   `turn.complete`; timed ones at 300 ms, 1 s and 2.5 s through `$.clock.after` (`setTimeout` is not in the plugin's type
   environment); a `key` on the row that changes each time, to force a fresh mount; and `$.ui.invalidate('ui.resolve')`, which
   `InvalidatableEventName` refuses. An `AskUserQuestion` panel leaves the row alone — only the next-step box takes it. Fix it
   in the app or not at all; from here it only burns round trips.
 - Nothing is lost to that: the band still holds the note (only a button clears one) and `$.store`'s `notes` holds every note a
   fork wrote, so `/<mod> notes` reads back whatever the band was hiding.
-- A real survey (`AbovePrompt`'s `hasSurvey`) takes the whole row, the built-in's way; neither question UI sets it, and drawing
-  a note without its buttons under `hasSurvey` was tried and dropped as pointless.
+- A real survey (`AbovePrompt`'s `hasSurvey`) takes the whole row, the built-in's way. Neither question UI sets it, so that
+  branch has never been seen to run; a variant that kept the note's text under a survey was written and reverted untested.
 - Every note a fork writes goes to `$.store` (`notes`, last 100) with its outcome, `duplicate` and `stale` ones included: a note
   is never lost because the band didn't show it. `/<mod> notes` prints the last 10, newest first.
 - Each button the person presses is written onto that note's entry (`did`, in order: the explainer's label, the understood
   label, the action's label, `Dismiss` or `Close`), so the log says what became of a note, not only whether it reached the
-  band. The band's note carries `loggedAt` to find its entry; a sample has none and records nothing.
+  band. The band's note carries `loggedAt` to find its entry. `logNote` and `mark` rewrite the whole list, so both go through
+  one queue (`writeNotes`); two sessions writing in the same instant can still race. `/<mod> notes` prints local time.
+- Buttons take the note they were drawn with (`Pinned`), not `st.band[st.at]`, and a second press on a note already gone does
+  nothing. The tests can't stage a press on a stale drawing (`ui.press` presses the current one), so that part is unpinned.
+- A sample is inert: no button on it writes `understood`, resets or advances the backoff, or touches the log. **I know this**
+  on a sample used to put `"sample"` into `understood` for good.
 - The action button's prompt gets the whole note, `explain` included (the shapes append it): the fork wrote the details in a
   reply of its own, so the main thread has never seen them.
 - you-should-know's `look` rules borrow ideas from Claude Code's built-in You should know prompt, rewritten: never paste

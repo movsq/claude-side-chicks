@@ -13,9 +13,9 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 //
 // When, matched to Claude Code's built-in You should know mod: at the main loop's every shape.everyRequests-th request, at most
 // once per turn; and when the turn ends with shape.turnEndMin or more requests since the last check (fewer carry over to the next
-// turn). Either can be null (off). Backoff as the built-in's, with Dismiss as the ignore
-// (nothing else clears a note, so it is the only "not useful" there is): after shape.freeIgnores dismissed in a row, skip 1, 2,
-// 4 … shape.skipCap checks; the action, the explainer and the understood button reset it.
+// turn). Either can be null (off). Backoff on the built-in's schedule, with Dismiss as the ignore since nothing else clears a
+// note: after shape.freeIgnores dismissed in a row, skip 1, 2, 4 … shape.skipCap checks; the action, the explainer and the
+// understood button reset it.
 // Only once someone typed in this session (no checks in unattended runs). Each check's tokens go to $.store "checks".
 // Sessions drawn on one of shape.skipSurfaces are left alone.
 // /<name> off mutes this session only; nothing is saved. Topics already shown are kept in $.store and listed to the fork, so a
@@ -70,7 +70,7 @@ const KNOWN_MAX = 40
 const BAND_MAX = 2
 const EXPLAIN_MAX = 4_000
 const CHECKS_KEPT = 50
-// Every note a fork writes is kept here, shown or not, so none is ever lost: /<name> notes reads them back.
+// Every note a fork writes is logged, shown or not, with the buttons pressed on it: /<name> notes reads them back.
 const NOTES_KEPT = 100
 const NOTES_SHOWN = 10
 
@@ -85,11 +85,11 @@ type Check = {
   cacheWrite?: number
 }
 
-// A note in the band, with whether its explainer is open (the person opened it, so Dismiss then counts as no ignore) and
-// whether /<name> sample put it there (a sample is nobody's advice: dismissing one counts as nothing either).
+// A note in the band: whether its explainer is open (Dismiss, then labelled Close, is no ignore), whether /<name> sample put it
+// there (a sample is nobody's advice: no button on it touches the store), and the log entry it came from.
 type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: number }
 
-// A note a fork wrote, with when and what became of it ('shown', or why it never reached the band).
+// A note a fork wrote: when, whether it reached the band ('shown', or why not), and the buttons pressed on it, in order.
 type Logged = { at: number; outcome: Check['outcome']; note: Note; did?: string[] }
 
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
@@ -99,6 +99,8 @@ type State = {
   at: number
   // Bumped by every typed prompt: a check that finishes after a newer one was sent is stale and dropped.
   generation: number
+  // The person's last THEIRS_KEPT typed messages (no slash commands): the fork's language sample.
+  theirs: string[]
   hasTyped: boolean
   // /<name> off: this session only.
   isMuted: boolean
@@ -118,6 +120,7 @@ const fresh = (): State => ({
   band: [],
   at: 0,
   generation: 0,
+  theirs: [],
   hasTyped: false,
   isMuted: false,
   isChecking: false,
@@ -141,7 +144,27 @@ export const skipsAfter = (shape: Shape, ignoredInARow: number) =>
 // turn.complete's answer is handed over in the prompt (after the cached prefix: only its own tokens are uncached).
 const REPLY_MAX = 24_000
 
-export const instructions = (shape: Shape, known: string[], reply = '', isHasty = false, understood: string[] = []) =>
+// Told only to write "in the language the person writes in", and then "not the language of files, memory, names or tool
+// output", a hasty fork still went by what filled the conversation — a Czech MEMORY.md, Czech tool output — and wrote Czech in
+// an English session. So it gets the person's own last few messages to read the language off.
+const THEIRS_KEPT = 3
+const THEIRS_MAX = 400
+
+const language = (shape: Shape, theirs: string[]) => {
+  const fields = shape.explain === null ? 'topic and note' : 'topic, note and explain'
+  const sample = theirs.join('\n').slice(-THEIRS_MAX).trim()
+  const links = "Don't use links unless the exact URL appeared in the conversation."
+  return sample === ''
+    ? `Write ${fields} in the language of the person's own messages in the conversation (their latest, if they vary), not`
+      + ` the language of files, memory, names or tool output. ${links}`
+    : `Write ${fields} in the language of the person's own messages, quoted here only so you can tell which language that is`
+      + ` (don't answer them):\n<their_messages>\n${sample}\n</their_messages>\nNot the language of files, memory, names or`
+      + ` tool output. ${links}`
+}
+
+export const instructions = (
+  shape: Shape, known: string[], reply = '', isHasty = false, understood: string[] = [], theirs: string[] = [],
+) =>
   [
     'Stop being the assistant for this one reply: you are now a side reviewer reading the conversation above. Use no tools.',
     isHasty ? 'Answer straight away, without thinking it over.' : '',
@@ -160,9 +183,7 @@ export const instructions = (shape: Shape, known: string[], reply = '', isHasty 
       ? ''
       : `"explain": "markdown, newlines written as \\n: first a title in **bold** on its own line that states the takeaway in plain`
         + ` words (a plain claim, not a question), then at most ${shape.explain.maxWords} words: ${shape.explain.style}"}`,
-    shape.explain === null
-      ? "Write topic and note in the language of the person's own messages in the conversation (their latest, if they vary), not the language of files, memory, names or tool output. Don't use links unless the exact URL appeared in the conversation."
-      : "Write topic, note and explain in the language of the person's own messages in the conversation (their latest, if they vary), not the language of files, memory, names or tool output. Don't use links unless the exact URL appeared in the conversation.",
+    language(shape, theirs),
     known.length === 0
       ? ''
       : `Already flagged earlier (never repeat these, even reworded):\n${known.map(t => `- ${t}`).join('\n')}`,
@@ -206,20 +227,34 @@ async function log($: EngineInterface, check: Check) {
   await $.store.set('checks', [...list, check].slice(-CHECKS_KEPT))
 }
 
+// One write to `notes` at a time: logNote and mark each read the whole list and write it back, so two at once (a fork that
+// finishes while a button is pressed) would drop one of them. This process only; two sessions in the same instant can race.
+const notesQueue: { tail: Promise<unknown> } = { tail: Promise.resolve() }
+
+function writeNotes(write: () => Promise<void>): Promise<void> {
+  const run = notesQueue.tail.then(write, write)
+  notesQueue.tail = run.catch(() => undefined)
+  return run
+}
+
 // Kept apart from the checks so the notes outlive them: a note dropped as duplicate or stale is still a note the fork wrote,
-// and /<name> notes is the only way back to one the band already lost.
+// and /<name> notes is the only way back to one the band no longer shows.
 async function logNote($: EngineInterface, entry: Logged) {
-  const raw = await $.store.get('notes').catch(() => undefined)
-  const list = Array.isArray(raw) ? raw : []
-  await $.store.set('notes', [...list, entry].slice(-NOTES_KEPT))
+  await writeNotes(async () => {
+    const raw = await $.store.get('notes').catch(() => undefined)
+    const list = Array.isArray(raw) ? raw : []
+    await $.store.set('notes', [...list, entry].slice(-NOTES_KEPT))
+  })
 }
 
 // The button the person pressed, written onto the entry that note was logged under: /<name> notes then says what became of
-// each one, not only whether it reached the band. A sample has no entry (`loggedAt` undefined) and records nothing.
+// each one, not only whether it reached the band.
 async function mark($: EngineInterface, at: number | undefined, label: string) {
   if (at === undefined) return
-  const kept = await readLog($)
-  await $.store.set('notes', kept.map(e => (e.at === at ? { ...e, did: [...(e.did ?? []), label] } : e)))
+  await writeNotes(async () => {
+    const kept = await readLog($)
+    await $.store.set('notes', kept.map(e => (e.at === at ? { ...e, did: [...(e.did ?? []), label] } : e)))
+  })
 }
 
 async function readLog($: EngineInterface): Promise<Logged[]> {
@@ -249,7 +284,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const known = await readKnown($)
     const understood = await readKnown($, 'understood')
     const isLow = !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined && lowEffortKeepsCache(st.model)
-    const prompt = instructions(shape, known, lastReply, !isLow, understood)
+    const prompt = instructions(shape, known, lastReply, !isLow, understood, st.theirs)
     const reply = await $.model.fork(isLow ? { prompt, effort: 'low' } : { prompt })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
@@ -282,18 +317,23 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
   }
 }
 
-// Empty the band (muted, or a sample takes it over).
+// Empty the band: /<name> off.
 function clear(st: State, $: EngineInterface) {
   st.band = []
   st.at = 0
   $.ui.invalidate('ui.render')
 }
 
-// Take the note on screen out of the band; one waiting behind it comes into view.
-function drop(st: State, $: EngineInterface) {
-  st.band.splice(st.at, 1)
+// Take a note out of the band: the one its button was drawn with, not whichever is on screen when the press lands (a press
+// between Next note and the redraw would hit the other one). False when it is already gone, so a second press does nothing.
+function drop(st: State, $: EngineInterface, pinned: Pinned) {
+  const i = st.band.indexOf(pinned)
+  if (i === -1) return false
+  st.band.splice(i, 1)
+  if (i < st.at) st.at -= 1
   st.at = Math.max(0, Math.min(st.at, st.band.length - 1))
   $.ui.invalidate('ui.render')
+  return true
 }
 
 // Next note: switch between the note on screen and the one waiting behind it.
@@ -302,63 +342,64 @@ function flip(st: State, $: EngineInterface) {
   $.ui.invalidate('ui.render')
 }
 
-// The person used the note: forget earlier ignores, as the built-in does on any answer.
-async function engaged(st: State, $: EngineInterface) {
-  drop(st, $)
-  await resetBackoff($)
-}
-
+// The person used a note: forget earlier ignores, as the built-in does on any answer.
 async function resetBackoff($: EngineInterface) {
   await $.store.set('ignoredInARow', 0)
   await $.store.set('skipsLeft', 0)
 }
 
 // Learn more: the explainer opens in the band; the note stays (with the action under it) and counts as used.
-async function expand(st: State, shape: Shape, $: EngineInterface) {
-  const pinned = st.band[st.at]
-  if (pinned !== undefined) pinned.isExpanded = true
+async function expand(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
+  if (!st.band.includes(pinned) || pinned.isExpanded) return
+  pinned.isExpanded = true
   $.ui.invalidate('ui.render')
+  if (pinned.isSample || shape.explain === null) return
   await resetBackoff($)
-  if (shape.explain !== null) await mark($, pinned?.loggedAt, shape.explain.label)
+  await mark($, pinned.loggedAt, shape.explain.label)
 }
 
 // Know this already: never flag the topic again, in any session.
-async function understand(st: State, shape: Shape, $: EngineInterface, note: Note) {
-  const at = st.band[st.at]?.loggedAt
-  await engaged(st, $)
+async function understand(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
+  if (!drop(st, $, pinned) || pinned.isSample) return
+  await resetBackoff($)
   const list = await readKnown($, 'understood')
-  await $.store.set('understood', [...list, note.topic].slice(-KNOWN_MAX))
-  if (shape.knownLabel !== null) await mark($, at, shape.knownLabel)
+  await $.store.set('understood', [...list, pinned.note.topic].slice(-KNOWN_MAX))
+  if (shape.knownLabel !== null) await mark($, pinned.loggedAt, shape.knownLabel)
 }
 
 // Dismiss: nothing else clears a note, so this is the ignore the backoff counts — unless the explainer was open, which already
 // counted as using it (Close only puts the note away), or the note is a sample, which was never advice to begin with.
-async function dismiss(st: State, shape: Shape, $: EngineInterface) {
-  const pinned = st.band[st.at]
-  const counts = pinned !== undefined && !pinned.isExpanded && !pinned.isSample
-  drop(st, $)
-  await mark($, pinned?.loggedAt, pinned?.isExpanded === true ? 'Close' : 'Dismiss')
-  if (!counts) return
+async function dismiss(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
+  if (!drop(st, $, pinned)) return
+  await mark($, pinned.loggedAt, pinned.isExpanded ? 'Close' : 'Dismiss')
+  if (pinned.isExpanded || pinned.isSample) return
   const n = num(await $.store.get('ignoredInARow')) + 1
   await $.store.set('ignoredInARow', n)
   await $.store.set('skipsLeft', skipsAfter(shape, n))
 }
 
-async function act(st: State, shape: Shape, $: EngineInterface, note: Note) {
-  const at = st.band[st.at]?.loggedAt
-  await engaged(st, $)
-  await mark($, at, shape.action.label)
-  const ask = shape.action.prompt(note)
+// The action: the prompt box first, so the press shows at once, then the bookkeeping.
+async function act(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
+  if (!drop(st, $, pinned)) return
+  const ask = shape.action.prompt(pinned.note)
   const box = await $.prompt.read().catch(() => undefined)
   const draft = box?.text.trim() ?? ''
   await $.prompt.fill({ text: draft === '' ? ask : `${box?.text ?? ''}\n\n${ask}` }).catch(() => undefined)
+  if (pinned.isSample) return
+  await resetBackoff($)
+  await mark($, pinned.loggedAt, shape.action.label)
 }
 
 // /<name> notes: the notes themselves, newest first — including the ones the band never showed.
 async function listNotes(shape: Shape, $: EngineInterface) {
   const kept = await readLog($)
   if (kept.length === 0) return `No notes yet. Every note a fork writes is kept, shown or not; the last ${NOTES_KEPT} stay.`
-  const when = (at: number) => new Date(at).toISOString().slice(0, 16).replace('T', ' ')
+  // The person's own clock: toISOString would print UTC.
+  const two = (n: number) => String(n).padStart(2, '0')
+  const when = (at: number) => {
+    const d = new Date(at)
+    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+  }
   const lines = kept.slice(-NOTES_SHOWN).reverse().map(e => {
     const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
     const more = e.note.explain === undefined ? '' : ' · came with details'
@@ -431,13 +472,16 @@ export function hooks(on: On, shape: Shape) {
     return { text: await status(st, shape, $) }
   })
 
-  // A typed prompt only opens the session to checks and dates the ones in flight. It never touches the band: an answer clicked
-  // on the agent's question submits a prompt like any other, and the note the person was reading has to survive it.
+  // A typed prompt opens the session to checks, makes a check still running stale, and joins the fork's language sample. It
+  // never touches the band: an answer clicked on the agent's question submits a prompt like any other, and the note the person
+  // was reading has to survive it.
   on('prompt.submit', async (_$, e, next) => {
     try {
       if (e.origin.kind === 'composer' || e.origin.kind === 'bridge') {
         st.hasTyped = true
         st.generation += 1
+        const text = e.text.trim()
+        if (text !== '' && !text.startsWith('/')) st.theirs = [...st.theirs, text].slice(-THEIRS_KEPT)
       }
     } catch {
       // never hold up the person's prompt
@@ -469,8 +513,8 @@ export function hooks(on: On, shape: Shape) {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    // A survey holds the band and the whole row yields to it, the built-in's way: the note is kept and drawn again after the
-    // question is answered. Drawing it without its buttons was tried and the host shows nothing (see AGENTS.md).
+    // A survey (hasSurvey) takes the whole row, the built-in's way; the note stays in the band and is drawn again when it goes.
+    // Neither of the desktop app's question UIs sets hasSurvey (measured, see AGENTS.md), so this branch has not been seen to run.
     const pinned = st.band[st.at]
     if (pinned === undefined || st.isMuted || e.props.hasSurvey) return next(e)
     const { note, isExpanded } = pinned
@@ -482,13 +526,13 @@ export function hooks(on: On, shape: Shape) {
     const explainer = shape.explain !== null && note.explain !== undefined ? note.explain : undefined
     const buttons: { key: string; label: string; onPress: () => unknown }[] = []
     if (!isExpanded && explainer !== undefined && shape.explain !== null) {
-      buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expand(st, shape, $) })
+      buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expand(st, shape, $, pinned) })
     }
     if (!isExpanded && shape.knownLabel !== null) {
-      buttons.push({ key: 'known', label: shape.knownLabel, onPress: () => understand(st, shape, $, note) })
+      buttons.push({ key: 'known', label: shape.knownLabel, onPress: () => understand(st, shape, $, pinned) })
     }
     if (isExpanded || explainer === undefined) {
-      buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, note) })
+      buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, pinned) })
     }
     // One more waits behind this one: switch to it instead of losing it.
     if (st.band.length > 1) buttons.push({ key: 'next', label: 'Next note', onPress: () => flip(st, $) })
@@ -518,7 +562,7 @@ export function hooks(on: On, shape: Shape) {
             </Box>
           ))}
           <Box marginRight={3}>
-            <Button key="dismiss" hotkey="0" plain dimColor role="dismiss" onPress={() => dismiss(st, shape, $)}>
+            <Button key="dismiss" hotkey="0" plain dimColor role="dismiss" onPress={() => dismiss(st, shape, $, pinned)}>
               {isExpanded ? 'Close' : 'Dismiss'}
             </Button>
           </Box>

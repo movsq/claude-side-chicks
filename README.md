@@ -26,18 +26,18 @@ notes; this mod brings the same idea to the desktop app.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count.
-- At most one check per turn. A note stays above the prompt until you press one of its buttons — sending prompts, answering
-  Claude's question or starting a new turn all leave it alone.
-- Claude's next-step box (the one with reply buttons) hides the note while it is open — the app's doing, not the mod's. Your
-  next message brings it back, and nothing is lost either way: `/<mod> notes` has every note it ever wrote.
-- If a check finds something while a note is still up, the new note waits behind it: the band says `1/2` and a **Next note**
-  button switches between the two. While both are waiting no check runs at all.
-- If you dismiss notes without using them, the mod backs off: after two in a row it skips 1, then 2, 4, up to 16 checks. Using a
-  note — its button, **I know this**, or opening the details — resets that.
+- At most one check per turn. A note stays above the prompt until you press one of its buttons. Sending a prompt,
+  answering Claude's question or starting a new turn doesn't clear it.
+- Claude's next-step box (the one with reply buttons) hides the note while it is open. The app does that, not the mod.
+  Your next message brings the note back, and the note is in `/<mod> notes` either way.
+- If a check finds something while a note is still up, the new note waits behind it: the band says `1/2` and a
+  **Next note** button switches between the two. While both wait, no check runs.
+- If you dismiss notes without using them, the mod backs off: after two in a row it skips 1, then 2, 4, up to 16 checks.
+  Pressing a note's button or **I know this**, or opening its details, resets that.
 - It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
-- No note is ever lost: every one a check writes is logged, including the ones the band never showed (a repeat of an earlier
-  topic, or one that arrived after you had moved on). `/<mod> notes` lists the last 10, and the last 100 are kept. Each entry
-  also records the buttons you pressed on it, in order — `pressed Show more → Discuss in chat`.
+- Every note a check writes is logged, including ones the band never showed: a repeat of an earlier topic, or one that
+  arrived after you had moved on. The log keeps the last 100, and `/<mod> notes` lists the last 10. Each entry also
+  records the buttons you pressed on it, in order, for example `pressed Show more → Discuss in chat`.
 
 ## Effort and the cache
 
@@ -88,26 +88,26 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | --- | --- |
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
-| `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. Run it twice for two notes, to see the `1/2` counter and **Next note**. |
-| `/<mod> notes` | Lists the last 10 notes it wrote, newest first: the ones it never showed and why, and which buttons you pressed on each. |
+| `/<mod> sample` | Shows the mod's sample note so you can see the look. It costs nothing, and its buttons change nothing: **I know this** on a sample remembers no topic. Run it twice to get two notes and see the `1/2` counter and **Next note**. |
+| `/<mod> notes` | Lists the last 10 notes it wrote, newest first, with the reason for any it never showed and the buttons you pressed on each. |
 
-When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the buttons.
-you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or **Dismiss** (just
-this once). **Show more** opens details the side check wrote along with the note, so they cost nothing extra, with
-**Discuss in chat** (puts a question about the note *and the details* in your prompt box — Claude never saw them, the check
-wrote them) and **Close** under them. are-you-sure works the
-same way: its details say what Claude claimed, what being wrong would cost and how to check, and **Ask it** under them
-puts the question in your prompt box.
+When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the
+buttons. you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or
+**Dismiss** (just this once). **Show more** opens details the side check wrote along with the note, so they cost nothing
+extra, with **Discuss in chat** (puts a question about the note *and the details* in your prompt box, since the check
+wrote the details and Claude never saw them) and **Close** under them. are-you-sure works the same way: its details say
+what Claude claimed, what being wrong would cost and how to check, and **Ask it** under them puts the question in your
+prompt box.
 
 ### Keeping a note on screen while Claude asks you something
 
-The desktop app's **next-step box** — the small box with reply buttons under the last reply, the one a turn often ends
-with — takes the band's row. While it waits for your click the note is off screen; your next message brings it back.
+The desktop app's **next-step box** (the small box of reply buttons under the last reply, which a turn often ends with)
+takes the band's row. While it waits for your click the note is off screen, and your next message brings it back.
 Claude's other way of asking, the `AskUserQuestion` panel with its options and Submit, leaves the note alone.
 
-This cannot be fixed in a mod. While the box is open the app still asks the mod to draw (`hasSurvey` false, twelve rows
-free) and a draw follows every `ui.render` invalidate within two milliseconds — the app mounts none of them, with a
-changing row key or without. So ask Claude for the other one. Put this in your `~/.claude/CLAUDE.md`:
+A mod can't fix this. While the box is open the app still asks the mod to draw (`hasSurvey` false, twelve rows free),
+and a redraw arrives within two milliseconds of being asked for, but the app mounts none of these draws, with a changing
+row key or without. So ask Claude to use the panel instead. Put this in your `~/.claude/CLAUDE.md`:
 
 ```markdown
 ## Asking me things (Claude Code desktop app)
@@ -118,8 +118,8 @@ note from one of my mods is off screen while it sits there; the panel leaves it 
 draws no box at all, so keep it to the recap.
 ```
 
-Nothing is lost either way: the note stays in the band until you press one of its buttons, and `/<mod> notes` has every
-note the mod ever wrote, shown or not.
+Either way the note stays in the band until you press one of its buttons, and `/<mod> notes` has the last 100 notes the
+mod wrote, shown or not.
 
 ## Make your own
 
