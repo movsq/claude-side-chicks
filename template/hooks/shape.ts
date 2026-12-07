@@ -32,7 +32,10 @@ export const shape: Shape = {
   // The first button: what it puts in the prompt box (the person still sends it).
   action: {
     label: 'Explain',
-    prompt: note => `Tell me more about this side note, and whether we should act on it: "${note.note}"`,
+    // Where the shape has an explainer, send it along: the person read it before pressing, and Claude has never seen it.
+    prompt: note =>
+      `Tell me more about this side note, and whether we should act on it: "${note.note}"`
+      + (note.explain === undefined ? '' : `\n\nThe details it came with:\n\n${note.explain}`),
   },
   // An explainer the fork writes with the note, opened by a button in the band (no extra cost):
   // { label: 'Learn more', maxWords: 120, style: 'plain words, …' }. null = none.

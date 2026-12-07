@@ -83,6 +83,23 @@ surfaces, prompt box) through `claude-code/testing`.
   `skipCap` checks. The action, the understood button and opening the explainer reset it, and Close on an open explainer counts
   as neither.
 - The understood button keeps the topic in `$.store` (`understood`, last 40), listed to the fork; a note on such a topic is a `duplicate`.
+- **The desktop app's next-step box takes the band's row, and no plugin can get it back.** That box (reply buttons, drawn under
+  a reply once the turn ends) leaves the note off screen until the next prompt, when the app composes the band again and the
+  note returns by itself. Measured 2026-12-07 by writing the band's props to `$.store`: while the box is open the engine still
+  asks us to draw, with `hasSurvey` false (0 of 22 draws), `isCollapsed` undefined and `maxRows` 12, and a draw follows every
+  `$.ui.invalidate('ui.render')` within 2 ms — the app mounts none of them. Tried and reverted: an invalidate at
+  `turn.complete`; timed ones at 300 ms, 1 s and 2.5 s through `$.clock.after` (`setTimeout` is not in the plugin's type
+  environment); a `key` on the row that changes each time, to force a fresh mount; and `$.ui.invalidate('ui.resolve')`, which
+  `InvalidatableEventName` refuses. An `AskUserQuestion` panel leaves the row alone — only the next-step box takes it. Fix it
+  in the app or not at all; from here it only burns round trips.
+- Nothing is lost to that: the band still holds the note (only a button clears one) and `$.store`'s `notes` holds every note a
+  fork wrote, so `/<mod> notes` reads back whatever the band was hiding.
+- A real survey (`AbovePrompt`'s `hasSurvey`) takes the whole row, the built-in's way; neither question UI sets it, and drawing
+  a note without its buttons under `hasSurvey` was tried and dropped as pointless.
+- Every note a fork writes goes to `$.store` (`notes`, last 100) with its outcome, `duplicate` and `stale` ones included: a note
+  is never lost because the band didn't show it. `/<mod> notes` prints the last 10, newest first.
+- The action button's prompt gets the whole note, `explain` included (the shapes append it): the fork wrote the details in a
+  reply of its own, so the main thread has never seen them.
 - you-should-know's `look` rules borrow ideas from Claude Code's built-in You should know prompt, rewritten: never paste
   that prompt's text into this repo (it's Anthropic's, the repo is MIT).
 - Shown topics are kept in `$.store` (`known`, last 40), listed to the fork, and a repeat is dropped as `duplicate`.

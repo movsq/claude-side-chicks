@@ -28,11 +28,15 @@ notes; this mod brings the same idea to the desktop app.
   don't count.
 - At most one check per turn. A note stays above the prompt until you press one of its buttons — sending prompts, answering
   Claude's question or starting a new turn all leave it alone.
+- Claude's next-step box (the one with reply buttons) hides the note while it is open — the app's doing, not the mod's. Your
+  next message brings it back, and nothing is lost either way: `/<mod> notes` has every note it ever wrote.
 - If a check finds something while a note is still up, the new note waits behind it: the band says `1/2` and a **Next note**
   button switches between the two. While both are waiting no check runs at all.
 - If you dismiss notes without using them, the mod backs off: after two in a row it skips 1, then 2, 4, up to 16 checks. Using a
   note — its button, **I know this**, or opening the details — resets that.
 - It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
+- No note is ever lost: every one a check writes is logged, including the ones the band never showed (a repeat of an earlier
+  topic, or one that arrived after you had moved on). `/<mod> notes` lists the last 10, and the last 100 are kept.
 
 ## Effort and the cache
 
@@ -76,7 +80,7 @@ Each mod adds a slash command named after it. With no argument it prints its sta
 ```
 
 ```
-On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. /you-should-know off | on (this session) | sample
+On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. 0 notes kept. /you-should-know off | on (this session) | sample | notes
 ```
 
 | Command | Effect |
@@ -84,11 +88,13 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
 | `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. Run it twice for two notes, to see the `1/2` counter and **Next note**. |
+| `/<mod> notes` | Lists the last 10 notes it wrote, newest first, with the ones it never showed and why. |
 
 When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the buttons.
 you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or **Dismiss** (just
 this once). **Show more** opens details the side check wrote along with the note, so they cost nothing extra, with
-**Discuss in chat** (puts a question about the note in your prompt box) and **Close** under them. are-you-sure works the
+**Discuss in chat** (puts a question about the note *and the details* in your prompt box — Claude never saw them, the check
+wrote them) and **Close** under them. are-you-sure works the
 same way: its details say what Claude claimed, what being wrong would cost and how to check, and **Ask it** under them
 puts the question in your prompt box.
 

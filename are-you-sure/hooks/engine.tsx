@@ -70,6 +70,9 @@ const KNOWN_MAX = 40
 const BAND_MAX = 2
 const EXPLAIN_MAX = 4_000
 const CHECKS_KEPT = 50
+// Every note a fork writes is kept here, shown or not, so none is ever lost: /<name> notes reads them back.
+const NOTES_KEPT = 100
+const NOTES_SHOWN = 10
 
 type Check = {
   at: number
@@ -85,6 +88,9 @@ type Check = {
 // A note in the band, with whether its explainer is open (the person opened it, so Dismiss then counts as no ignore) and
 // whether /<name> sample put it there (a sample is nobody's advice: dismissing one counts as nothing either).
 type Pinned = { note: Note; isExpanded: boolean; isSample: boolean }
+
+// A note a fork wrote, with when and what became of it ('shown', or why it never reached the band).
+type Logged = { at: number; outcome: Check['outcome']; note: Note }
 
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
 type State = {
@@ -200,6 +206,21 @@ async function log($: EngineInterface, check: Check) {
   await $.store.set('checks', [...list, check].slice(-CHECKS_KEPT))
 }
 
+// Kept apart from the checks so the notes outlive them: a note dropped as duplicate or stale is still a note the fork wrote,
+// and /<name> notes is the only way back to one the band already lost.
+async function logNote($: EngineInterface, entry: Logged) {
+  const raw = await $.store.get('notes').catch(() => undefined)
+  const list = Array.isArray(raw) ? raw : []
+  await $.store.set('notes', [...list, entry].slice(-NOTES_KEPT))
+}
+
+async function readLog($: EngineInterface): Promise<Logged[]> {
+  const raw = await $.store.get('notes').catch(() => undefined)
+  return (Array.isArray(raw) ? raw : []).filter(
+    (e): e is Logged => typeof e === 'object' && e !== null && 'note' in e,
+  )
+}
+
 async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string, lastReply = '') {
   if (!st.hasTyped || st.isMuted || st.isChecking || st.band.length >= BAND_MAX || st.checkedTurn === turnId) return
   // Claimed before the first await, so a second trigger in the meantime returns above.
@@ -242,6 +263,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       : [...known, ...understood].some(t => norm(t) === norm(found.topic)) ? 'duplicate'
       : 'shown'
     await log($, { at: startedAt, trigger, outcome, ms, ...tokens })
+    if (found !== null) await logNote($, { at: startedAt, outcome, note: found })
     if (outcome !== 'shown' || found === null) return
     await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
     // Behind whatever the band already shows: the person keeps reading the note they were on, with 1/2 to say one more waits.
@@ -318,6 +340,22 @@ async function act(st: State, shape: Shape, $: EngineInterface, note: Note) {
   await $.prompt.fill({ text: draft === '' ? ask : `${box?.text ?? ''}\n\n${ask}` }).catch(() => undefined)
 }
 
+// /<name> notes: the notes themselves, newest first — including the ones the band never showed.
+async function listNotes(shape: Shape, $: EngineInterface) {
+  const kept = await readLog($)
+  if (kept.length === 0) return `No notes yet. Every note a fork writes is kept, shown or not; the last ${NOTES_KEPT} stay.`
+  const when = (at: number) => new Date(at).toISOString().slice(0, 16).replace('T', ' ')
+  const lines = kept.slice(-NOTES_SHOWN).reverse().map(e => {
+    const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
+    const more = e.note.explain === undefined ? '' : ' · came with details'
+    return `- ${when(e.at)} · ${e.note.topic}${why}${more}\n  ${e.note.note}`
+  })
+  return [
+    `${Math.min(NOTES_SHOWN, kept.length)} of ${kept.length} notes kept, newest first (/${shape.name} keeps ${NOTES_KEPT}):`,
+    ...lines,
+  ].join('\n')
+}
+
 async function status(st: State, shape: Shape, $: EngineInterface) {
   const state = st.isMuted ? 'Muted in this session' : 'On'
   const raw = await $.store.get('checks').catch(() => undefined)
@@ -329,7 +367,7 @@ async function status(st: State, shape: Shape, $: EngineInterface) {
     `${state}. Last ${checks.length} checks: ${checks.filter(c => c.outcome === 'shown').length} shown,`,
     `${checks.filter(c => c.outcome === 'skipped').length} skipped by the backoff. Tokens over ${forks.length} forks:`,
     `${k(sum('cacheRead'))} cache read, ${k(sum('cacheWrite'))} cache write, ${sum('input')} uncached in, ${sum('output')} out.`,
-    `/${shape.name} off | on (this session) | sample`,
+    `${(await readLog($)).length} notes kept. /${shape.name} off | on (this session) | sample | notes`,
   ].join(' ')
 }
 
@@ -342,8 +380,8 @@ export function hooks(on: On, shape: Shape) {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: shape.name,
-      description: `${shape.about}: off/on (this session), sample, or status with no argument`,
-      argumentHint: '[on|off|sample]',
+      description: `${shape.about}: off/on (this session), sample, notes, or status with no argument`,
+      argumentHint: '[on|off|sample|notes]',
     })
     return next(e)
   })
@@ -374,6 +412,7 @@ export function hooks(on: On, shape: Shape) {
           : 'Sample note shown above the prompt. Run it again for a second one, to see the counter and Next note.',
       }
     }
+    if (arg === 'notes') return { text: await listNotes(shape, $) }
     return { text: await status(st, shape, $) }
   })
 
@@ -415,6 +454,8 @@ export function hooks(on: On, shape: Shape) {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    // A survey holds the band and the whole row yields to it, the built-in's way: the note is kept and drawn again after the
+    // question is answered. Drawing it without its buttons was tried and the host shows nothing (see AGENTS.md).
     const pinned = st.band[st.at]
     if (pinned === undefined || st.isMuted || e.props.hasSurvey) return next(e)
     const { note, isExpanded } = pinned

@@ -32,7 +32,8 @@ export const shape: Shape = {
 
   action: {
     label: 'Ask it',
-    prompt: note => note.note,
+    // The question, then the details it came with: Claude never saw them, the fork wrote them.
+    prompt: note => note.note + (note.explain === undefined ? '' : `\n\nThe details it came with:\n\n${note.explain}`),
   },
   explain: {
     label: 'Show more',

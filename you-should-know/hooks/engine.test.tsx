@@ -75,8 +75,10 @@ async function turn(
   await rig.clock.advance(0)
 }
 
-const band = ($: Engine, surface: 'terminal' | 'desktop') =>
-  $.ui.mount({ plugin: shape.name, surface, component: 'AbovePrompt', props: { hasSurvey: false } } as never)
+const band = ($: Engine, surface: 'terminal' | 'desktop', hasSurvey = false) =>
+  $.ui.mount({ plugin: shape.name, surface, component: 'AbovePrompt', props: { hasSurvey } } as never)
+
+// The band yields the whole row while a survey holds it; the note is kept and comes back after.
 
 const hasNote = async ($: Engine) => {
   const ui = await band($, SURFACE)
@@ -92,6 +94,10 @@ test('shape: name, tags and limits make sense', async () => {
   expect(shape.tags.length).toBeGreaterThan(0)
   expect(shape.everyRequests !== null || shape.turnEndMin !== null).toBe(true)
   expect(shape.action.prompt(shape.sample).trim()).not.toBe('')
+  // A shape with an explainer sends it along with the note: the person read it, Claude never saw it.
+  if (shape.explain !== null) {
+    expect(shape.action.prompt({ ...shape.sample, explain: 'THE DETAILS' })).toContain('THE DETAILS')
+  }
 })
 
 test('instructions: the look lines, every tag, the word limit, and the topics already shown', async () => {
@@ -330,6 +336,33 @@ test('/<name> sample shows the sample note without a fork; twice shows the count
   expect(rig.calls.forks).toBe(0)
 })
 
+test('every note a fork writes is logged, shown or not, and /<name> notes reads them back', async ($, on) => {
+  const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
+  await turn($, rig, 't1', N)
+  // The same topic again: the band never shows it, the log keeps it all the same.
+  await turn($, rig, 't2', N)
+  const kept = rig.store.get('notes') as { outcome: string; note: { topic: string; note: string } }[]
+  expect(kept.map(e => e.outcome)).toEqual(['shown', 'duplicate'])
+  expect(kept.every(e => e.note.topic === 'Effort lowered' && e.note.note === 'We set effort to medium.')).toBe(true)
+
+  const text = (await $.command.run(cmd('notes'))).text ?? ''
+  expect(text).toContain('2 of 2 notes kept')
+  expect(text).toContain('· Effort lowered')
+  expect(text).toContain('We set effort to medium.')
+  expect(text).toContain('never shown (duplicate)')
+  expect((await $.command.run(cmd(''))).text).toContain('2 notes kept')
+})
+
+test('a survey holding the band hides the note, which is still there once it goes', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await turn($, rig, 't1', N)
+  const ui = await band($, SURFACE, true)
+  expect(await ui.find({ type: 'Box' })).toBe(undefined)
+  await ui.unmount()
+  expect(await hasNote($)).toBe(true)
+})
+
 test('low effort only on models that take effort per message', () => {
   for (const m of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-mythos-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
     expect(lowEffortKeepsCache(m)).toBe(true)
@@ -394,6 +427,19 @@ if (shape.explain !== null) {
     await ui.unmount()
     expect(await hasNote($)).toBe(false)
     expect(rig.store.get('ignoredInARow')).toBe(0)
+  })
+
+  test(`the action sends the ${label} details with the note`, async ($, on) => {
+    const rig = engine(on, NOTE_X)
+    await turn($, rig, 't1', N)
+    const ui = await band($, SURFACE)
+    await ui.press({ key: 'learn' })
+    await ui.press({ key: 'act' })
+    await ui.unmount()
+    expect(rig.calls.filled[0]).toContain('Replies come faster.')
+    expect(rig.calls.filled[0]).toBe(
+      shape.action.prompt({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.', explain: EXPLAIN }),
+    )
   })
 
   test(`no ${label} button when the fork wrote no explainer`, async ($, on) => {

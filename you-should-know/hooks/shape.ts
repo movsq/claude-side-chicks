@@ -45,7 +45,11 @@ export const shape: Shape = {
 
   action: {
     label: 'Discuss in chat',
-    prompt: note => `Tell me more about this side note, and whether we should act on it: "${note.note}"`,
+    // The details go into the prompt too: the person read them before pressing, and Claude has never seen them — the fork
+    // wrote them, in a reply of its own that the main thread knows nothing about.
+    prompt: note =>
+      `Tell me more about this side note, and whether we should act on it: "${note.note}"`
+      + (note.explain === undefined ? '' : `\n\nThe details it came with:\n\n${note.explain}`),
   },
   explain: {
     label: 'Show more',
