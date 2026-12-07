@@ -12,12 +12,13 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // counter and switches with Next note. No check runs while both slots are full, so nothing a fork wrote is thrown away.
 //
 // When: mid-turn once shape.everyRequests main-loop requests ran since the last check, counted across turns; at turn end once
-// shape.turnEndMin did (fewer carry over to the next turn). Either can be null (off). shape.minGapMinutes null: at most one
-// check per turn. Else at least that many minutes between mid-turn checks and any number per turn, so a 40-minute turn gets
-// one every so often. The gap holds back mid-turn checks only: a turn end needs turnEndMin requests, and a turn that had a
-// mid-turn fork is always closed by one at its end, however few requests followed. A mid-turn fork lags a step behind and never
-// sees the final reply, where a long turn's summary and its passing decisions are. A turn end that finds a check still running
-// waits for it and then checks.
+// shape.turnEndMin did, or the turn itself ran that many (a mid-turn fork lags a step behind and never sees the final reply,
+// where a long turn's summary and its passing decisions are). Either can be null (off). shape.minGapMinutes null: at most one
+// check per turn. Else any number per turn, a mid-turn one only that many minutes after the last check, and once that many
+// minutes passed a turn end checks whatever is unchecked, however little: leftovers of short turns don't wait for the count.
+// Minutes on the session's own clock (activeNow): it runs while main-loop requests run and between turns, not between the
+// requests of a turn (tools, subagents, permission prompts, question panels), so a 9-minute script doesn't count as time
+// passing. A turn end that finds a check still running waits for it, then decides.
 // Not the built-in You should know mod's timing (Claude Code 2.1.337): that one checks only at a turn's own 7th, 13th …
 // request (index % 6, counted from 0 in each turn), until it shows a note, and never at turn end. Ours counts across turns so
 // short turns add up, and checks at turn end so the fork sees the final reply (<last_reply>).
@@ -55,12 +56,12 @@ export type Shape = {
   maxWords: number
   // Check mid-turn once N main-loop requests ran since the last check, counted across turns (null = never mid-turn).
   everyRequests: number | null
-  // Check at turn end when at least N requests ran since the last check, or (with minGapMinutes) when the turn had a mid-turn
-  // check, to see its final reply (null = never at turn end).
+  // Check at turn end when at least N requests ran since the last check, or the turn itself ran N, so a long turn's final reply
+  // is always read (null = never at turn end).
   turnEndMin: number | null
-  // null: at most one check per turn. Else at least this many minutes between the starts of two mid-turn checks (and from any
-  // check to the next mid-turn one) in a session, and any number per turn: a 40-minute turn gets a check every so often.
-  // Turn ends don't wait for it.
+  // null: at most one check per turn. Else minutes on the session's clock (requests and the time between turns; not tools or
+  // prompts inside a turn): a mid-turn check needs this many since the last check started, and once this many passed a turn
+  // end checks whatever is unchecked. Any number of checks per turn: a 40-minute turn gets one every so often.
   minGapMinutes: number | null
   // Leave sessions drawn on these surfaces alone, e.g. ['terminal'] where a built-in mod already does the job.
   skipSurfaces: string[]
@@ -108,6 +109,9 @@ type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: n
 // A note a fork wrote: when, whether it reached the band ('shown', or why not), and the buttons pressed on it, in order.
 type Logged = { at: number; outcome: Check['outcome']; note: Note; did?: string[] }
 
+// A main-loop turn that ended: its reply (<last_reply>) and how many requests it ran.
+type TurnEnd = { turnId: string; answer: string; requests: number }
+
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
 type State = {
   // Oldest first, at most BAND_MAX; `at` is the one on screen.
@@ -121,15 +125,20 @@ type State = {
   // Keep them coming on the question: Dismiss counts as no ignore for the rest of this session.
   isKeepingOn: boolean
   isChecking: boolean
-  // A turn end that came while a check was running: checked once that one is done (endDue decides then).
-  pendingEnd: { turnId: string; answer: string } | undefined
-  // Main-loop requests since the last check (or skip), across turns; the turn that last had one; and when it started, in
-  // $.clock.now()'s milliseconds (shape.minGapMinutes).
+  // A turn end that came while a check was running: decided once that one is done (closeTurn).
+  pendingEnd: TurnEnd | undefined
+  // Main-loop requests since the last check (or skip), across turns; the turn that last had one; and when it started, on the
+  // session's clock (activeNow, shape.minGapMinutes).
   unchecked: number
   checkedTurn: string | undefined
-  // The turn whose check last got as far as the fork (not skipped by the backoff or a surface): its end closes it.
-  forkedTurn: string | undefined
   lastCheckAt: number | undefined
+  // The session's clock: $.clock.now() less excludedMs, the time between the requests of a turn. stepEndAt: when the turn's
+  // last main-loop request ended (wall clock), until the next one starts or the turn ends.
+  excludedMs: number
+  stepEndAt: number | undefined
+  // The turn the main loop is in and how many requests it ran (turnEndMin).
+  turnId: string | undefined
+  turnRequests: number
   // The main loop's model and effort, from its last request: decide whether the fork may ask for low effort.
   model: string | undefined
   hasNumericEffort: boolean
@@ -149,8 +158,11 @@ const fresh = (): State => ({
   pendingEnd: undefined,
   unchecked: 0,
   checkedTurn: undefined,
-  forkedTurn: undefined,
   lastCheckAt: undefined,
+  excludedMs: 0,
+  stepEndAt: undefined,
+  turnId: undefined,
+  turnRequests: 0,
   model: undefined,
   hasNumericEffort: false,
   lowEffortMissed: false,
@@ -311,8 +323,8 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
   st.isChecking = true
   try {
     // Too soon after the last check: the requests stay counted, and the next request or turn end asks again. Turn ends don't
-    // wait for the gap (turnEndMin and endDue gate them).
-    const now = await $.clock.now().catch(() => Date.now())
+    // wait for the gap here (endDue weighs it).
+    const now = await activeNow(st, $)
     const gap = shape.minGapMinutes === null || trigger === 'end' ? 0 : shape.minGapMinutes * 60_000
     if (st.lastCheckAt !== undefined && now - st.lastCheckAt < gap) return
     st.lastCheckAt = now
@@ -334,7 +346,6 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const understood = await readKnown($, 'understood')
     const isLow = !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined && lowEffortKeepsCache(st.model)
     const prompt = instructions(shape, known, lastReply, !isLow, understood, st.theirs)
-    st.forkedTurn = turnId
     const reply = await $.model.fork(isLow ? { prompt, effort: 'low' } : { prompt })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
@@ -373,17 +384,36 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     st.isChecking = false
     const end = st.pendingEnd
     st.pendingEnd = undefined
-    if (end !== undefined && endDue(st, shape, end.turnId)) {
-      void check(st, shape, $, 'end', end.turnId, end.answer).catch(() => undefined)
-    }
+    if (end !== undefined) void closeTurn(st, shape, $, end).catch(() => undefined)
   }
 }
 
-// Whether a turn end checks: enough requests since the last check, or this turn had a mid-turn fork that the end closes (only
-// with minGapMinutes: without it a turn gets one check at most).
-function endDue(st: State, shape: Shape, turnId: string) {
+const wallNow = ($: EngineInterface) => $.clock.now().catch(() => Date.now())
+
+// The session's clock, in ms: wall time less the gaps between the requests of a turn.
+async function activeNow(st: State, $: EngineInterface) {
+  return (await wallNow($)) - st.excludedMs
+}
+
+// Whether a turn end checks: turnEndMin requests since the last check or in the turn itself, or (with minGapMinutes) that many
+// minutes on the session's clock since the last check and anything unchecked. No check yet in this session: the counts decide.
+async function endDue(st: State, shape: Shape, $: EngineInterface, end: TurnEnd) {
   if (shape.turnEndMin === null) return false
-  return st.unchecked >= shape.turnEndMin || (shape.minGapMinutes !== null && st.forkedTurn === turnId)
+  if (st.unchecked >= shape.turnEndMin || end.requests >= shape.turnEndMin) return true
+  if (shape.minGapMinutes === null || st.unchecked === 0 || st.lastCheckAt === undefined) return false
+  return (await activeNow(st, $)) - st.lastCheckAt >= shape.minGapMinutes * 60_000
+}
+
+// A turn ended: check it if endDue says so. A check running (often the turn's own mid-turn one, its fork racing the final
+// reply) makes it wait: that check's end calls this again.
+async function closeTurn(st: State, shape: Shape, $: EngineInterface, end: TurnEnd) {
+  if (st.isChecking) {
+    st.pendingEnd = end
+    return
+  }
+  if (!(await endDue(st, shape, $, end))) return
+  if (st.isChecking) st.pendingEnd = end
+  else await check(st, shape, $, 'end', end.turnId, end.answer)
 }
 
 // Empty the band: /<name> off.
@@ -599,23 +629,40 @@ export function hooks(on: On, shape: Shape) {
   })
 
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined) {
-      st.model = e.model
-      st.hasNumericEffort = typeof e.effort === 'number'
-      st.unchecked += 1
-      if (shape.everyRequests !== null && st.unchecked >= shape.everyRequests) {
-        void check(st, shape, $, 'step', e.turnId).catch(() => undefined)
-      }
+    if (e.agentId !== undefined) return yield* next(e)
+    // Since this turn's previous request ended, tools, subagents, permission prompts or a question panel ran: off the clock.
+    const startAt = await wallNow($)
+    if (st.stepEndAt !== undefined) st.excludedMs += Math.max(0, startAt - st.stepEndAt)
+    st.stepEndAt = undefined
+    if (st.turnId !== e.turnId) {
+      st.turnId = e.turnId
+      st.turnRequests = 0
     }
-    return yield* next(e)
+    st.turnRequests += 1
+    st.model = e.model
+    st.hasNumericEffort = typeof e.effort === 'number'
+    st.unchecked += 1
+    if (shape.everyRequests !== null && st.unchecked >= shape.everyRequests) {
+      void check(st, shape, $, 'step', e.turnId).catch(() => undefined)
+    }
+    try {
+      return yield* next(e)
+    } finally {
+      st.stepEndAt = await wallNow($)
+    }
   })
 
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      // From the last request to the turn's end is inside the turn too; from here to the next turn's first request counts.
+      const now = await wallNow($)
+      if (st.stepEndAt !== undefined) st.excludedMs += Math.max(0, now - st.stepEndAt)
+      st.stepEndAt = undefined
+    }
     const result = await next(e)
     if (e.agentId === undefined && !e.isAborted && e.reason !== 'refusal' && shape.turnEndMin !== null) {
-      // A check still running (often this turn's own mid-turn one, its fork racing the final reply): wait for it.
-      if (st.isChecking) st.pendingEnd = { turnId: e.turnId, answer: e.answer }
-      else if (endDue(st, shape, e.turnId)) void check(st, shape, $, 'end', e.turnId, e.answer).catch(() => undefined)
+      const requests = st.turnId === e.turnId ? st.turnRequests : 0
+      void closeTurn(st, shape, $, { turnId: e.turnId, answer: e.answer, requests }).catch(() => undefined)
     }
     return result
   })

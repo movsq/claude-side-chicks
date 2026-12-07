@@ -26,10 +26,11 @@ export const shape: Shape = {
 
   // When it checks. Each check is one fork: mostly a cache read of the conversation, a few hundred tokens out.
   everyRequests: 12, // mid-turn, once 12 model requests ran since the last check, across turns (null = never mid-turn)
-  turnEndMin: 6, // at turn end, when 6+ requests ran since the last check (null = never at turn end)
-  // At least 10 minutes between mid-turn checks in a session, any number per turn (null = at most one check per turn, no
-  // gap). A turn that had a mid-turn check is also checked at its end, gap or not, to see the final reply. Keep
-  // everyRequests above turnEndMin, or short turns pay for two checks (mid-turn, then the end) where one would do.
+  turnEndMin: 6, // at turn end, when 6+ requests ran since the last check or in the turn itself (null = never at turn end)
+  // Minutes on the session's clock, which runs during model requests and between turns, not while tools or prompts hold up a
+  // turn: a mid-turn check needs 10 since the last check, and after 10 a turn end checks whatever is unchecked. Any number of
+  // checks per turn (null = at most one per turn, no clock). Keep everyRequests above turnEndMin, or short turns pay for two
+  // checks (mid-turn, then the end) where one would do.
   minGapMinutes: 10,
   skipSurfaces: [], // e.g. ['terminal'] to stay out of terminal sessions
 
