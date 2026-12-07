@@ -26,9 +26,12 @@ notes; this mod brings the same idea to the desktop app.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count.
-- At most one check per turn. A note clears after you send two prompts without using it.
-- If you ignore notes, the mod backs off: after two ignored notes in a row it skips 1, then 2, 4, up to 16 checks.
-  Pressing the button or **Dismiss** resets that.
+- At most one check per turn. A note stays above the prompt until you press one of its buttons — sending prompts, answering
+  Claude's question or starting a new turn all leave it alone.
+- If a check finds something while a note is still up, the new note waits behind it: the band says `1/2` and a **Next note**
+  button switches between the two. While both are waiting no check runs at all.
+- If you dismiss notes without using them, the mod backs off: after two in a row it skips 1, then 2, 4, up to 16 checks. Using a
+  note — its button, **I know this**, or opening the details — resets that.
 - It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
 
 ## Effort and the cache
@@ -80,7 +83,7 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | --- | --- |
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
-| `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. |
+| `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. Run it twice for two notes, to see the `1/2` counter and **Next note**. |
 
 When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the buttons.
 you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or **Dismiss** (just

@@ -6,12 +6,16 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // A side check over the conversation: one $.model.fork, as the main thread last sent it, so the API serves it from the prompt
 // cache. At low effort only on a model that takes effort per message (lowEffortKeepsCache); elsewhere a level other than the
 // session's would write the whole conversation to the cache again, so the fork runs at the session's level and is asked for haste. It answers NONE or one note; the note sits in the band above the prompt
-// until the action button (puts a prompt in the prompt box), Dismiss, or shape.clearAfterPrompts typed prompts (counted as ignored).
+// until a button clears it: the action (puts a prompt in the prompt box), the understood button, or Dismiss. Nothing else takes a
+// note away — typed prompts, answered questions and new turns all leave it where it is.
+// A note found while one is still in the band waits behind it: the band holds BAND_MAX of them, shows one at a time with a 1/2
+// counter and switches with Next note. No check runs while both slots are full, so nothing a fork wrote is thrown away.
 //
 // When, matched to Claude Code's built-in You should know mod: at the main loop's every shape.everyRequests-th request, at most
 // once per turn; and when the turn ends with shape.turnEndMin or more requests since the last check (fewer carry over to the next
-// turn). Either can be null (off). Backoff as the built-in's: after shape.freeIgnores notes ignored in a row, skip 1, 2, 4 …
-// shape.skipCap checks; pressing the action or Dismiss resets it.
+// turn). Either can be null (off). Backoff as the built-in's, with Dismiss as the ignore
+// (nothing else clears a note, so it is the only "not useful" there is): after shape.freeIgnores dismissed in a row, skip 1, 2,
+// 4 … shape.skipCap checks; the action, the explainer and the understood button reset it.
 // Only once someone typed in this session (no checks in unattended runs). Each check's tokens go to $.store "checks".
 // Sessions drawn on one of shape.skipSurfaces are left alone.
 // /<name> off mutes this session only; nothing is saved. Topics already shown are kept in $.store and listed to the fork, so a
@@ -54,16 +58,16 @@ export type Shape = {
   // null: no such button. Else a button with this label marks the topic as understood: it is cleared, kept in $.store
   // (`understood`, last 40) and listed to the fork as something never to flag again.
   knownLabel: string | null
-  // /<name> sample shows this note, to check the look without a fork.
+  // /<name> sample shows this note, to check the look without a fork; run twice, a second copy of it stacks behind the first.
   sample: Note
-  // A note shown through this many typed prompts is cleared and counts as ignored.
-  clearAfterPrompts: number
-  // Ignored notes in a row before the backoff starts skipping checks, and the most checks it skips in a row.
+  // Dismissed notes in a row before the backoff starts skipping checks, and the most checks it skips in a row.
   freeIgnores: number
   skipCap: number
 }
 
 const KNOWN_MAX = 40
+// Notes the band holds at once: the one it shows and one waiting behind it. Full, it stops checking rather than drop either.
+const BAND_MAX = 2
 const EXPLAIN_MAX = 4_000
 const CHECKS_KEPT = 50
 
@@ -78,12 +82,15 @@ type Check = {
   cacheWrite?: number
 }
 
+// A note in the band, with whether its explainer is open (the person opened it, so Dismiss then counts as no ignore) and
+// whether /<name> sample put it there (a sample is nobody's advice: dismissing one counts as nothing either).
+type Pinned = { note: Note; isExpanded: boolean; isSample: boolean }
+
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
 type State = {
-  current: Note | null
-  // The person opened the explainer: the note counts as used, so when it clears after clearAfterPrompts it isn't an ignore.
-  isExpanded: boolean
-  promptsSurvived: number
+  // Oldest first, at most BAND_MAX; `at` is the one on screen.
+  band: Pinned[]
+  at: number
   // Bumped by every typed prompt: a check that finishes after a newer one was sent is stale and dropped.
   generation: number
   hasTyped: boolean
@@ -102,9 +109,8 @@ type State = {
 }
 
 const fresh = (): State => ({
-  current: null,
-  isExpanded: false,
-  promptsSurvived: 0,
+  band: [],
+  at: 0,
   generation: 0,
   hasTyped: false,
   isMuted: false,
@@ -149,8 +155,8 @@ export const instructions = (shape: Shape, known: string[], reply = '', isHasty 
       : `"explain": "markdown, newlines written as \\n: first a title in **bold** on its own line that states the takeaway in plain`
         + ` words (a plain claim, not a question), then at most ${shape.explain.maxWords} words: ${shape.explain.style}"}`,
     shape.explain === null
-      ? "Write topic and note in the language the person writes in. Don't use links unless the exact URL appeared in the conversation."
-      : "Write topic, note and explain in the language the person writes in. Don't use links unless the exact URL appeared in the conversation.",
+      ? "Write topic and note in the language of the person's own messages in the conversation (their latest, if they vary), not the language of files, memory, names or tool output. Don't use links unless the exact URL appeared in the conversation."
+      : "Write topic, note and explain in the language of the person's own messages in the conversation (their latest, if they vary), not the language of files, memory, names or tool output. Don't use links unless the exact URL appeared in the conversation.",
     known.length === 0
       ? ''
       : `Already flagged earlier (never repeat these, even reworded):\n${known.map(t => `- ${t}`).join('\n')}`,
@@ -195,7 +201,7 @@ async function log($: EngineInterface, check: Check) {
 }
 
 async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string, lastReply = '') {
-  if (!st.hasTyped || st.isMuted || st.isChecking || st.current !== null || st.checkedTurn === turnId) return
+  if (!st.hasTyped || st.isMuted || st.isChecking || st.band.length >= BAND_MAX || st.checkedTurn === turnId) return
   // Claimed before the first await, so a second trigger in the meantime returns above.
   st.checkedTurn = turnId
   st.unchecked = 0
@@ -232,30 +238,43 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const found = parse(shape, reply.text)
     const outcome: Check['outcome'] =
       found === null ? 'none'
-      : asOf !== st.generation || st.current !== null ? 'stale'
+      : asOf !== st.generation || st.band.length >= BAND_MAX ? 'stale'
       : [...known, ...understood].some(t => norm(t) === norm(found.topic)) ? 'duplicate'
       : 'shown'
     await log($, { at: startedAt, trigger, outcome, ms, ...tokens })
     if (outcome !== 'shown' || found === null) return
     await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
-    st.current = found
-    st.isExpanded = false
-    st.promptsSurvived = 0
+    // Behind whatever the band already shows: the person keeps reading the note they were on, with 1/2 to say one more waits.
+    st.band.push({ note: found, isExpanded: false, isSample: false })
     $.ui.invalidate('ui.render')
   } finally {
     st.isChecking = false
   }
 }
 
+// Empty the band (muted, or a sample takes it over).
 function clear(st: State, $: EngineInterface) {
-  st.current = null
-  st.isExpanded = false
+  st.band = []
+  st.at = 0
+  $.ui.invalidate('ui.render')
+}
+
+// Take the note on screen out of the band; one waiting behind it comes into view.
+function drop(st: State, $: EngineInterface) {
+  st.band.splice(st.at, 1)
+  st.at = Math.max(0, Math.min(st.at, st.band.length - 1))
+  $.ui.invalidate('ui.render')
+}
+
+// Next note: switch between the note on screen and the one waiting behind it.
+function flip(st: State, $: EngineInterface) {
+  if (st.band.length > 1) st.at = (st.at + 1) % st.band.length
   $.ui.invalidate('ui.render')
 }
 
 // The person used the note: forget earlier ignores, as the built-in does on any answer.
 async function engaged(st: State, $: EngineInterface) {
-  clear(st, $)
+  drop(st, $)
   await resetBackoff($)
 }
 
@@ -266,7 +285,8 @@ async function resetBackoff($: EngineInterface) {
 
 // Learn more: the explainer opens in the band; the note stays (with the action under it) and counts as used.
 async function expand(st: State, $: EngineInterface) {
-  st.isExpanded = true
+  const pinned = st.band[st.at]
+  if (pinned !== undefined) pinned.isExpanded = true
   $.ui.invalidate('ui.render')
   await resetBackoff($)
 }
@@ -278,8 +298,13 @@ async function understand(st: State, $: EngineInterface, note: Note) {
   await $.store.set('understood', [...list, note.topic].slice(-KNOWN_MAX))
 }
 
-async function ignored(st: State, shape: Shape, $: EngineInterface) {
-  clear(st, $)
+// Dismiss: nothing else clears a note, so this is the ignore the backoff counts — unless the explainer was open, which already
+// counted as using it (Close only puts the note away), or the note is a sample, which was never advice to begin with.
+async function dismiss(st: State, shape: Shape, $: EngineInterface) {
+  const pinned = st.band[st.at]
+  const counts = pinned !== undefined && !pinned.isExpanded && !pinned.isSample
+  drop(st, $)
+  if (!counts) return
   const n = num(await $.store.get('ignoredInARow')) + 1
   await $.store.set('ignoredInARow', n)
   await $.store.set('skipsLeft', skipsAfter(shape, n))
@@ -335,27 +360,30 @@ export function hooks(on: On, shape: Shape) {
       }
     }
     if (arg === 'sample') {
-      st.current = shape.sample
-      st.isExpanded = false
-      st.promptsSurvived = 0
+      if (st.band.length >= BAND_MAX) return { text: `The band is full (${BAND_MAX} notes). Dismiss one to make room.` }
+      // Run twice to see what two notes look like: the second says so in its text, or Next note would look like it did nothing.
+      const isSecond = st.band.length > 0
+      const note = isSecond
+        ? { ...shape.sample, topic: `${shape.sample.topic} 2`, note: `${shape.sample.note} This is the second one.` }
+        : shape.sample
+      st.band.push({ note, isExpanded: false, isSample: true })
       $.ui.invalidate('ui.render')
-      return { text: 'Sample note shown above the prompt.' }
+      return {
+        text: isSecond
+          ? `Second sample note shown: the band says 1/${st.band.length} and Next note switches between them.`
+          : 'Sample note shown above the prompt. Run it again for a second one, to see the counter and Next note.',
+      }
     }
     return { text: await status(st, shape, $) }
   })
 
-  on('prompt.submit', async ($, e, next) => {
+  // A typed prompt only opens the session to checks and dates the ones in flight. It never touches the band: an answer clicked
+  // on the agent's question submits a prompt like any other, and the note the person was reading has to survive it.
+  on('prompt.submit', async (_$, e, next) => {
     try {
       if (e.origin.kind === 'composer' || e.origin.kind === 'bridge') {
         st.hasTyped = true
         st.generation += 1
-        if (st.current !== null) {
-          st.promptsSurvived += 1
-          if (st.promptsSurvived >= shape.clearAfterPrompts) {
-            if (st.isExpanded) clear(st, $)
-            else void ignored(st, shape, $).catch(() => undefined)
-          }
-        }
       }
     } catch {
       // never hold up the person's prompt
@@ -387,8 +415,9 @@ export function hooks(on: On, shape: Shape) {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const note = st.current
-    if (note === null || st.isMuted || e.props.hasSurvey) return next(e)
+    const pinned = st.band[st.at]
+    if (pinned === undefined || st.isMuted || e.props.hasSurvey) return next(e)
+    const { note, isExpanded } = pinned
     const { Box, Button, Markdown, Text } = $.ui.resolve(e)
     // Laid out like the built-in's desktop note: the tag as a coloured lead beside the wrapping text, then plain link-style
     // buttons (hotkeys 1, 2, … and 0 for Dismiss once the band has focus), indented to the text. Two steps when the note has an
@@ -396,15 +425,17 @@ export function hooks(on: On, shape: Shape) {
     const ink = (shape.tags.find(t => t.label === note.tag) ?? shape.tags[0])?.color ?? 'warning'
     const explainer = shape.explain !== null && note.explain !== undefined ? note.explain : undefined
     const buttons: { key: string; label: string; onPress: () => unknown }[] = []
-    if (!st.isExpanded && explainer !== undefined && shape.explain !== null) {
+    if (!isExpanded && explainer !== undefined && shape.explain !== null) {
       buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expand(st, $) })
     }
-    if (!st.isExpanded && shape.knownLabel !== null) {
+    if (!isExpanded && shape.knownLabel !== null) {
       buttons.push({ key: 'known', label: shape.knownLabel, onPress: () => understand(st, $, note) })
     }
-    if (st.isExpanded || explainer === undefined) {
+    if (isExpanded || explainer === undefined) {
       buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, note) })
     }
+    // One more waits behind this one: switch to it instead of losing it.
+    if (st.band.length > 1) buttons.push({ key: 'next', label: 'Next note', onPress: () => flip(st, $) })
     return (
       <Box flexDirection="column" marginTop={1}>
         <Box flexDirection="row" alignItems="flex-start">
@@ -412,11 +443,12 @@ export function hooks(on: On, shape: Shape) {
             <Text color={ink} bold>
               {note.tag}
             </Text>
+            {st.band.length > 1 ? <Text color="subtle">{` ${st.at + 1}/${st.band.length}`}</Text> : null}
             <Text color="subtle"> · </Text>
           </Box>
           <Text wrap="wrap">{note.note}</Text>
         </Box>
-        {st.isExpanded && explainer !== undefined ? (
+        {isExpanded && explainer !== undefined ? (
           <Box marginTop={1}>
             <Markdown key="explain" text={explainer} />
           </Box>
@@ -430,8 +462,8 @@ export function hooks(on: On, shape: Shape) {
             </Box>
           ))}
           <Box marginRight={3}>
-            <Button key="dismiss" hotkey="0" plain dimColor role="dismiss" onPress={() => engaged(st, $)}>
-              {st.isExpanded ? 'Close' : 'Dismiss'}
+            <Button key="dismiss" hotkey="0" plain dimColor role="dismiss" onPress={() => dismiss(st, shape, $)}>
+              {isExpanded ? 'Close' : 'Dismiss'}
             </Button>
           </Box>
         </Box>

@@ -54,7 +54,6 @@ export const shape: Shape = {
       + ' conversation.**\n- Quickest check: run /are-you-sure and look at the cache read and cache write totals.',
   },
 
-  clearAfterPrompts: 2,
   freeIgnores: 2,
   skipCap: 16,
 }

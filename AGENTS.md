@@ -30,7 +30,8 @@ tests/run are-you-sure       # one or more mods by folder name
 ./new-mod <name>             # then edit <name>/hooks/shape.ts, the description in plugin.json, and marketplace.json
 ./sync-engine                # after changing template/hooks/engine.tsx or engine.test.tsx
 claude --plugin-dir ./<mod>  # try a mod in a real session (watched: saving reloads it)
-                             #   then /<mod> sample shows the shape's sample note (no fork, free); /<mod> = status + token totals
+                             #   then /<mod> sample shows the shape's sample note (no fork, free; twice = two notes, for the
+                             #   1/2 counter and Next note); /<mod> = status + token totals
 ```
 
 Needs the `claude` CLI on PATH. The tests never call a model: `engine.test.tsx` stands in for the engine (fork, store,
@@ -74,8 +75,13 @@ surfaces, prompt box) through `claude-code/testing`.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - At most one check per turn; requests since the last check carry over between turns.
-- Backoff: after `freeIgnores` ignored notes in a row, skip 1, 2, 4 … `skipCap` checks; any button resets it (action, Dismiss,
-  the explainer, the understood button). A note whose explainer was opened clears after `clearAfterPrompts` without counting as ignored.
+- A note stays in the band until a button clears it (action, understood, Dismiss). Typed prompts never clear one: a click on an
+  answer button under the agent's question submits a prompt like any other, and the note has to survive it.
+- A note found while one is still in the band waits behind it: `BAND_MAX` (2) at once, one on screen with a `1/2` counter and a
+  Next note button. No check starts while both slots are full, so no fork's answer is paid for and thrown away.
+- Backoff: Dismiss is the ignore it counts (nothing else clears a note); after `freeIgnores` dismissed in a row, skip 1, 2, 4 …
+  `skipCap` checks. The action, the understood button and opening the explainer reset it, and Close on an open explainer counts
+  as neither.
 - The understood button keeps the topic in `$.store` (`understood`, last 40), listed to the fork; a note on such a topic is a `duplicate`.
 - you-should-know's `look` rules borrow ideas from Claude Code's built-in You should know prompt, rewritten: never paste
   that prompt's text into this repo (it's Anthropic's, the repo is MIT).

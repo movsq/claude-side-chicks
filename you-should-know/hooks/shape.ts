@@ -66,7 +66,6 @@ export const shape: Shape = {
       + ' **I know this**, on the first screen, hides the topic for good.',
   },
 
-  clearAfterPrompts: 2,
   freeIgnores: 2,
   skipCap: 16,
 }

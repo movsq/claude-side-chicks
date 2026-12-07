@@ -41,7 +41,6 @@ export const shape: Shape = {
   knownLabel: null,
   sample: { tag: 'Side note', topic: 'sample', note: 'This is a sample note, to check the look. Real ones come from the fork.' },
 
-  clearAfterPrompts: 2,
   freeIgnores: 2,
   skipCap: 16,
 }

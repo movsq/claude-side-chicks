@@ -21,7 +21,9 @@ const SURFACE = SURFACES[0] ?? 'desktop'
 
 // Stands in for the engine: prompts, requests and turns pass through, the fork answers `reply`, the store is a Map.
 const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
-  const calls = { forks: 0, prompts: [] as string[], efforts: [] as (string | undefined)[], filled: [] as string[], usage: USAGE }
+  const calls = {
+    forks: 0, prompts: [] as string[], efforts: [] as (string | undefined)[], filled: [] as string[], usage: USAGE, reply,
+  }
   const store = new Map<string, unknown>()
   on('prompt.submit', (_, e) => ({ text: e.text }) as never)
   on('turn.complete', (_, e) => ({ text: e.answer }) as never)
@@ -33,7 +35,7 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
     calls.forks += 1
     calls.prompts.push(e.prompt)
     calls.efforts.push(e.effort)
-    return { value: { isAnswered: true, text: reply, usage: calls.usage } } as never
+    return { value: { isAnswered: true, text: calls.reply, usage: calls.usage } } as never
   })
   on('store.get', (_, e) => ({ value: store.get(e.key) }) as never)
   on('store.set', (_, e) => {
@@ -89,7 +91,6 @@ test('shape: name, tags and limits make sense', async () => {
   expect(shape.name).toMatch(/^[a-z0-9-]{1,64}$/)
   expect(shape.tags.length).toBeGreaterThan(0)
   expect(shape.everyRequests !== null || shape.turnEndMin !== null).toBe(true)
-  expect(shape.clearAfterPrompts).toBeGreaterThan(0)
   expect(shape.action.prompt(shape.sample).trim()).not.toBe('')
 })
 
@@ -98,6 +99,7 @@ test('instructions: the look lines, every tag, the word limit, and the topics al
   for (const line of shape.look) expect(text).toContain(line)
   for (const tag of shape.tags) expect(text).toContain(`"${tag.label}" (${tag.means})`)
   expect(text).toContain(`at most ${shape.maxWords} words`)
+  expect(text).toContain("the language of the person's own messages in the conversation")
   expect(text).toContain('- Old topic')
   expect(instructions(shape, [])).not.toContain('Already flagged')
   expect(instructions(shape, [])).not.toContain('last_reply')
@@ -167,35 +169,74 @@ for (const surface of SURFACES) {
   })
 }
 
-test('an ignored note clears after clearAfterPrompts typed prompts; ignores past freeIgnores skip the next check', async ($, on) => {
+test('typed prompts and whole turns leave the note where it is: only a button clears it', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await turn($, rig, 't1', N)
+  expect(await hasNote($)).toBe(true)
+  // Two more typed prompts (an answer clicked on the agent's question submits one just like Enter does) and two turn ends.
+  await turn($, rig, 'idle1', 0)
+  await turn($, rig, 'idle2', 0)
+  expect(await hasNote($)).toBe(true)
+  expect(rig.store.get('ignoredInARow')).toBe(undefined)
+})
+
+test('Dismiss counts as the ignore; ignores past freeIgnores skip the next check', async ($, on) => {
   const rig = engine(on, NOTE)
   rig.store.set('ignoredInARow', shape.freeIgnores)
   await turn($, rig, 't1', N)
-  expect(await hasNote($)).toBe(true)
-  for (let i = 1; i < shape.clearAfterPrompts; i++) {
-    await turn($, rig, `idle${i}`, 0)
-    expect(await hasNote($)).toBe(true)
-  }
-  await turn($, rig, 'last', 0)
+  const ui = await band($, SURFACE)
+  await ui.press({ key: 'dismiss' })
+  await ui.unmount()
   expect(await hasNote($)).toBe(false)
   expect(rig.store.get('ignoredInARow')).toBe(shape.freeIgnores + 1)
   expect(rig.store.get('skipsLeft')).toBe(1)
 
-  await turn($, rig, 't4', N)
+  await turn($, rig, 't2', N)
   expect(rig.calls.forks).toBe(1)
   expect(rig.store.get('skipsLeft')).toBe(0)
   expect(outcomes(rig)).toEqual(['shown', 'skipped'])
 })
 
-test('Dismiss resets the backoff', async ($, on) => {
+test('the action button resets the backoff', async ($, on) => {
   const rig = engine(on, NOTE)
   rig.store.set('ignoredInARow', 5)
   await turn($, rig, 't1', N)
   const ui = await band($, SURFACE)
-  await ui.press({ key: 'dismiss' })
+  await ui.press({ key: 'act' })
   await ui.unmount()
   expect(rig.store.get('ignoredInARow')).toBe(0)
   expect(await hasNote($)).toBe(false)
+})
+
+test('a second note waits behind the first, Next note switches, and nothing is checked while both slots are full', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await turn($, rig, 't1', N)
+  rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Second thing', note: 'A newer note arrived.' })
+  await turn($, rig, 't2', N)
+  expect(rig.calls.forks).toBe(2)
+  expect(outcomes(rig)).toEqual(['shown', 'shown'])
+
+  const ui = await band($, SURFACE)
+  // The first note keeps the screen; the counter says one more is waiting.
+  expect((await ui.find({ type: 'Box' }))?.text).toContain('We set effort to medium.')
+  expect((await ui.find({ type: 'Box' }))?.text).toContain('1/2')
+  await ui.press({ key: 'next' })
+  expect((await ui.find({ type: 'Box' }))?.text).toContain('A newer note arrived.')
+  expect((await ui.find({ type: 'Box' }))?.text).toContain('2/2')
+  await ui.unmount()
+
+  // Both slots full: no fork, however long the next turn runs.
+  await turn($, rig, 't3', 2 * N + 1)
+  expect(rig.calls.forks).toBe(2)
+
+  // Dismissing the one on screen leaves the other alone in the band, with no counter and no Next note.
+  const ui2 = await band($, SURFACE)
+  await ui2.press({ key: 'dismiss' })
+  expect((await ui2.find({ type: 'Box' }))?.text).toContain('We set effort to medium.')
+  expect((await ui2.find({ type: 'Box' }))?.text).not.toContain('1/2')
+  expect(await ui2.find({ key: 'next' })).toBe(undefined)
+  await ui2.unmount()
+  expect(await hasNote($)).toBe(true)
 })
 
 for (const surface of shape.skipSurfaces) {
@@ -263,13 +304,29 @@ test('/<name> off mutes this session only, saving nothing; status sums the token
   expect(text).toContain(`/${shape.name} off`)
 })
 
-test('/<name> sample shows the sample note without a fork', async ($, on) => {
+test('/<name> sample shows the sample note without a fork; twice shows the counter, and neither is an ignore', async ($, on) => {
   const rig = engine(on, 'NONE')
   on('command.run', () => ({ text: '' }) as never)
-  await $.command.run(cmd('sample'))
+  expect((await $.command.run(cmd('sample'))).text).toContain('Run it again')
   const ui = await band($, SURFACE)
   expect((await ui.find({ type: 'Box' }))?.text).toContain(shape.sample.note)
+  expect((await ui.find({ type: 'Box' }))?.text).not.toContain('1/2')
+  expect(await ui.find({ key: 'next' })).toBe(undefined)
   await ui.unmount()
+
+  expect((await $.command.run(cmd('sample'))).text).toContain('Second sample')
+  const ui2 = await band($, SURFACE)
+  expect((await ui2.find({ type: 'Box' }))?.text).toContain('1/2')
+  await ui2.press({ key: 'next' })
+  expect((await ui2.find({ type: 'Box' }))?.text).toContain('2/2')
+  expect((await ui2.find({ type: 'Box' }))?.text).toContain('This is the second one.')
+  // A third has nowhere to go, and dismissing a sample tells the backoff nothing.
+  expect((await $.command.run(cmd('sample'))).text).toContain('band is full')
+  await ui2.press({ key: 'dismiss' })
+  await ui2.press({ key: 'dismiss' })
+  await ui2.unmount()
+  expect(await hasNote($)).toBe(false)
+  expect(rig.store.get('ignoredInARow')).toBe(undefined)
   expect(rig.calls.forks).toBe(0)
 })
 
@@ -319,7 +376,7 @@ test('instructions and parse: the explainer only when the shape asks for one; un
 
 if (shape.explain !== null) {
   const label = shape.explain.label
-  test(`${label} opens the explainer, keeps the action, resets the backoff, and the note then clears without an ignore`, async ($, on) => {
+  test(`${label} opens the explainer, keeps the action, resets the backoff, and Close then clears it without an ignore`, async ($, on) => {
     const rig = engine(on, NOTE_X)
     rig.store.set('ignoredInARow', 5)
     await turn($, rig, 't1', N)
@@ -332,9 +389,9 @@ if (shape.explain !== null) {
     expect(await ui.find({ key: 'act' })).not.toBe(undefined)
     expect(await ui.find({ key: 'known' })).toBe(undefined)
     expect((await ui.find({ key: 'dismiss' }))?.text).toBe('Close')
-    await ui.unmount()
     expect(rig.store.get('ignoredInARow')).toBe(0)
-    for (let i = 0; i < shape.clearAfterPrompts; i++) await turn($, rig, `idle${i}`, 0)
+    await ui.press({ key: 'dismiss' })
+    await ui.unmount()
     expect(await hasNote($)).toBe(false)
     expect(rig.store.get('ignoredInARow')).toBe(0)
   })
