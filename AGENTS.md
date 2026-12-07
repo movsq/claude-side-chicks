@@ -81,10 +81,13 @@ surfaces, prompt box) through `claude-code/testing`.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - Requests since the last check carry over between turns. `minGapMinutes` null: at most one check per turn. Else at least that
-  many minutes between check starts in a session (`$.clock.now()`), any number per turn; a check that's too soon leaves the
-  count alone, so the next request or turn end tries again. you-should-know: 12 mid-turn, 6 at turn end, 10 minutes (keep
-  `everyRequests` above `turnEndMin`, or mid-turn wins and short turns never get checked with their final reply). Chosen
-  2026-12-07 from 496 of the owner's turns: median 3 requests, but the long ones run 30–40 minutes on 15–85 requests.
+  many minutes from any check's start to the next mid-turn one in a session (`$.clock.now()`), any number per turn; a mid-turn
+  check that's too soon leaves the count alone, so the next request or turn end tries again. Turn ends ignore the gap: they
+  need `turnEndMin` requests, and a turn whose mid-turn check reached the fork is closed by one at its end however few requests
+  followed (a mid-turn fork never sees the final reply). A turn end that finds a check running (`pendingEnd`) checks once it's
+  done. you-should-know: 12 mid-turn, 6 at turn end, 10 minutes (keep `everyRequests` above `turnEndMin`, or short turns pay
+  for two checks). Chosen 2026-12-07 from 496 of the owner's turns: median 3 requests, but the long ones run 30–40 minutes on
+  15–85 requests. Closing every turn that had a mid-turn check: the owner's call, 2026-12-07.
 - A note stays in the band until a button clears it (action, understood, Dismiss). Typed prompts never clear one: a click on an
   answer button under the agent's question submits a prompt like any other, and the note has to survive it.
 - A note found while one is still in the band waits behind it: `BAND_MAX` (2) at once, one on screen with a `1/2` counter and a

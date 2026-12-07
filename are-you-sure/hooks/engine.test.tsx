@@ -13,9 +13,10 @@ const EXPLAIN = '**Effort is now medium**\n\n- Replies come faster.'
 const NOTE_X = JSON.stringify({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.', explain: EXPLAIN })
 const USAGE = { input_tokens: 16, output_tokens: 108, cache_read_input_tokens: 166_766, cache_creation_input_tokens: 283 }
 
-// Requests in a turn that make a check: mid-turn when the shape checks mid-turn, else at turn end.
-const N = shape.everyRequests ?? shape.turnEndMin ?? 1
-const TRIGGER = shape.everyRequests !== null ? 'step' : 'end'
+// Requests in a turn that make one check: at turn end when the shape checks there, else mid-turn. (A turn that has a mid-turn
+// check is closed by a second one at its end, when the shape has both and a gap: turn end comes first so a turn checks once.)
+const N = shape.turnEndMin ?? shape.everyRequests ?? 1
+const TRIGGER = shape.turnEndMin !== null ? 'end' : 'step'
 const SURFACES = (['desktop', 'terminal'] as const).filter(s => !shape.skipSurfaces.includes(s))
 const SURFACE = SURFACES[0] ?? 'desktop'
 // The shape's least time between checks, in ms (0: none, at most one check per turn instead).
@@ -137,9 +138,11 @@ test("backoff matches the built-in's: two ignores free, then 1, 2, 4 … up to 1
   expect([1, 2, 3, 4, 5, 6, 7, 8, 12].map(n => skipsAfter(s, n))).toEqual([0, 0, 1, 2, 4, 8, 16, 16, 16])
 })
 
-test('a check fires on schedule, once in a turn where no time passes, and logs its tokens', async ($, on) => {
+const triggers = (rig: Rig) => ((rig.store.get('checks') ?? []) as { trigger: string }[]).map(c => c.trigger)
+
+test('a check fires on schedule and logs its tokens', async ($, on) => {
   const rig = engine(on, 'NONE')
-  await turn($, rig, 't1', 2 * N + 1)
+  await turn($, rig, 't1', N)
   expect(rig.calls.forks).toBe(1)
   expect(rig.calls.prompts[0]).toContain(shape.look[0] ?? '')
   const log = rig.store.get('checks') as { trigger: string; outcome: string; cacheRead: number }[]
@@ -148,21 +151,57 @@ test('a check fires on schedule, once in a turn where no time passes, and logs i
 
 if (shape.minGapMinutes !== null && shape.everyRequests !== null) {
   const every = shape.everyRequests
-  test('a long turn gets a check each time the gap has passed and enough requests ran; a quick one waits', async ($, on) => {
+  const steps = (rig: Rig) => triggers(rig).filter(t => t === 'step').length
+  test('a long turn gets a mid-turn check each time the gap has passed and enough requests ran; a quick one waits', async ($, on) => {
     const rig = engine(on, 'NONE')
-    // No time passes: one check, however many requests.
+    // No time passes: one mid-turn check, however many requests.
     await turn($, rig, 't1', 3 * every)
-    expect(rig.calls.forks).toBe(1)
+    expect(steps(rig)).toBe(1)
     // A long turn: the gap passes every `every` requests, so it checks about that often.
     await turn($, rig, 't2', 3 * every, {}, {}, { perRequest: GAP / every })
-    expect(rig.calls.forks).toBeGreaterThanOrEqual(3)
-    // Right after a check, a new turn waits for the gap, then checks.
-    const before = rig.calls.forks
+    expect(steps(rig)).toBeGreaterThanOrEqual(4)
+    // Right after a check, a new turn's requests wait for the gap, then check.
+    const before = steps(rig)
     await turn($, rig, 't3', every, {}, {}, { before: 0 })
-    expect(rig.calls.forks).toBe(before)
+    expect(steps(rig)).toBe(before)
     await turn($, rig, 't4', every)
-    expect(rig.calls.forks).toBe(before + 1)
+    expect(steps(rig)).toBe(before + 1)
   })
+
+  if (shape.turnEndMin !== null) {
+    test("a turn that had a mid-turn check is checked again at its end, for the final reply, gap or not", async ($, on) => {
+      const rig = engine(on, 'NONE')
+      // The mid-turn check comes at the last request: nothing follows it but the reply.
+      await turn($, rig, 't1', every)
+      expect(triggers(rig)).toEqual(['step', 'end'])
+      expect(rig.calls.prompts[1]).toContain('<last_reply>\nfinal answer t1\n</last_reply>')
+      // Turn ends don't wait for the gap: enough requests are enough.
+      await turn($, rig, 't2', shape.turnEndMin ?? 1, {}, {}, { before: 0 })
+      expect(triggers(rig)).toEqual(['step', 'end', 'end'])
+    })
+
+    test('a turn end that comes while the mid-turn fork runs waits for it, then checks', async ($, on) => {
+      const rig = engine(on, 'NONE')
+      const complete = () => $.turn.complete({
+        answer: 'final answer t1', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer',
+      } as TurnCompleteInput)
+      rig.calls.meanwhile = async () => {
+        rig.calls.meanwhile = undefined
+        await complete()
+      }
+      // The turn's last request starts the mid-turn fork, and the turn ends before that fork answers.
+      await rig.clock.advance(GAP)
+      await $.prompt.submit({ text: 'prompt t1', ...typed })
+      for (let index = 0; index < every; index++) {
+        for await (const _ of $.turn.step({ turnId: 't1', index, model: 'claude-opus-5-5', messageCount: index + 1 })) {
+          // no chunks
+        }
+      }
+      await rig.clock.advance(0)
+      expect(triggers(rig)).toEqual(['step', 'end'])
+      expect(rig.calls.prompts[1]).toContain('<last_reply>\nfinal answer t1\n</last_reply>')
+    })
+  }
 }
 
 if (shape.turnEndMin !== null) {
@@ -178,7 +217,7 @@ if (shape.turnEndMin !== null) {
       await turn($, rig, 't1', 1)
     }
     expect(rig.calls.forks).toBe(1)
-    expect((rig.store.get('checks') as { trigger: string }[]).map(c => c.trigger)).toEqual(['end'])
+    expect(triggers(rig)).toEqual(['end'])
     // The fork's prefix stops before the final reply: the check hands it over.
     expect(rig.calls.prompts[0]).toContain('<last_reply>\nfinal answer t1\n</last_reply>')
   })
@@ -345,12 +384,13 @@ test('/<name> off mutes this session only, saving nothing; status sums the token
   expect(rig.calls.forks).toBe(1)
 
   expect((await $.command.run(cmd('off'))).text).toContain('Muted in this session')
-  await turn($, rig, 't2', 2 * N + 1)
+  await turn($, rig, 't2', N)
   expect(rig.calls.forks).toBe(1)
   expect((await $.command.run(cmd(''))).text).toContain('Muted in this session.')
 
+  // The muted turn's requests still count: one more makes a check.
   await $.command.run(cmd('on'))
-  await turn($, rig, 't3', N)
+  await turn($, rig, 't3', 1)
   expect(rig.calls.forks).toBe(2)
 
   const text = (await $.command.run(cmd(''))).text ?? ''

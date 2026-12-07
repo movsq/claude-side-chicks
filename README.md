@@ -9,7 +9,7 @@ show nothing.
 
 | Mod | What it flags | When it checks | Where |
 | --- | --- | --- | --- |
-| [you-should-know](you-should-know/hooks/shape.ts) | One thing about the session you're likely to miss and would pay for missing: how something you rely on works, a decision Claude made in passing, a result that may be off | At most every 10 minutes: mid-turn after 12+ model requests, or at the end of a turn after 6+ | Desktop app only |
+| [you-should-know](you-should-know/hooks/shape.ts) | One thing about the session you're likely to miss and would pay for missing: how something you rely on works, a decision Claude made in passing, a result that may be off | Mid-turn after 12+ model requests, at most every 10 minutes; at the end of a turn after 6+, or of any turn that had a mid-turn check | Desktop app only |
 | [are-you-sure](are-you-sure/hooks/shape.ts) | A claim Claude stated confidently that you're about to rely on, with nothing in the conversation backing it, where being wrong would cost money, usage, data or a step you can't undo | At the end of every turn | Desktop app and terminal |
 
 are-you-sure writes the note as the question you would ask, for example *"Are you sure the side check is served from the
@@ -26,8 +26,8 @@ notes; this mod brings the same idea to the desktop app.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count.
-- you-should-know waits at least 10 minutes between checks, and any number fit in one turn, so a 40-minute turn gets a
-  few. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a
+- you-should-know waits at least 10 minutes between mid-turn checks, and any number fit in one turn, so a 40-minute turn
+  gets a few, plus one at its end to see the final reply. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a
   prompt, answering Claude's question or starting a new turn doesn't clear it.
 - Claude's next-step box (the one with reply buttons) hides the note while it is open. The app does that, not the mod.
   Your next message brings the note back, and the note is in `/<mod> notes` either way.
@@ -50,16 +50,17 @@ against Claude Code 2.1.337:
 | | Built-in | These mods |
 |---|---|---|
 | Mid-turn | At a turn's own 7th, 13th … request; the count starts over every turn | Once `everyRequests` requests have run since the last check, counted across turns |
-| At turn end | Never | Once `turnEndMin` requests have built up since the last check |
-| Per turn | Checks until it shows a note, then none for the rest of the turn | Any number, `minGapMinutes` apart (or one, where that's `null`) |
+| At turn end | Never | Once `turnEndMin` requests have built up since the last check, or after a mid-turn check in the same turn |
+| Per turn | Checks until it shows a note, then none for the rest of the turn | Any number mid-turn, `minGapMinutes` apart, then one at the end (or one in all, where that's `null`) |
 | Counts as ignored | A note you type past twice | A note you dismiss, and after two the band asks what you want |
 
 - **Counting across turns:** a turn with fewer than 7 requests never gets a check from the built-in, and most
   conversational turns are that short. Here short turns add up.
 - **Turn-end checks:** only at turn end does the check see Claude's final reply, where the claims are.
 - **A time gap:** the built-in checks every 6 requests of a turn whatever the clock says, and goes quiet for the rest
-  of the turn once it has shown a note. Here checks are at least 10 minutes apart, so quick turns don't pile up notes,
-  and a long turn (30–40 minutes) can still get a few.
+  of the turn once it has shown a note. Here mid-turn checks are at least 10 minutes apart, and a long turn (30–40
+  minutes) can still get a few. A mid-turn check never sees the final reply, so a turn that had one gets another at
+  its end.
 - **Dismiss as the ignore:** a note stays until you press a button, so you can type past it and deal with it later
   without the mod backing off. And when it would back off, it asks first.
 
@@ -168,8 +169,8 @@ The fields in [`template/hooks/shape.ts`](template/hooks/shape.ts) are commented
 | `look` | What the side check looks for and what it skips, one line each. The engine adds the rest of the prompt. |
 | `tags` | The label shown before the note, what it means (told to the model) and its colour. |
 | `maxWords`, `noteStyle` | How long the note may be and how it's written. |
-| `everyRequests`, `turnEndMin` | Check mid-turn once N model requests ran since the last check, and/or at turn end once N did (`null` turns either off). |
-| `minGapMinutes` | Least minutes between checks, any number per turn; `null` for at most one check per turn. |
+| `everyRequests`, `turnEndMin` | Check mid-turn once N model requests ran since the last check, and/or at turn end once N did or the turn had a mid-turn check (`null` turns either off). |
+| `minGapMinutes` | Least minutes before a mid-turn check, any number per turn (turn ends don't wait); `null` for at most one check per turn. |
 | `skipSurfaces` | Surfaces to stay out of, e.g. `['terminal']`. |
 | `action` | A button's label and the text it puts in the prompt box. |
 | `explain` | `null`, or a **Show more**-style button: the side check also writes an explainer of up to `maxWords` words in `style`, shown in the band when pressed, with the `action` button under it. |
