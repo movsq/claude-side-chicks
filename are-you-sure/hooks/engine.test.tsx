@@ -203,8 +203,9 @@ test('Dismiss counts as the ignore; ignores past freeIgnores skip the next check
   expect(outcomes(rig)).toEqual(['shown', 'skipped'])
 })
 
-test('the action button resets the backoff', async ($, on) => {
+test('the action button resets the backoff and is written on the note in the log', async ($, on) => {
   const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
   rig.store.set('ignoredInARow', 5)
   await turn($, rig, 't1', N)
   const ui = await band($, SURFACE)
@@ -212,6 +213,24 @@ test('the action button resets the backoff', async ($, on) => {
   await ui.unmount()
   expect(rig.store.get('ignoredInARow')).toBe(0)
   expect(await hasNote($)).toBe(false)
+  expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual([shape.action.label])
+  expect((await $.command.run(cmd('notes'))).text).toContain(`pressed ${shape.action.label}`)
+})
+
+test('Dismiss is written on the note too, and a sample records nothing', async ($, on) => {
+  const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
+  await turn($, rig, 't1', N)
+  const ui = await band($, SURFACE)
+  await ui.press({ key: 'dismiss' })
+  await ui.unmount()
+  expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual(['Dismiss'])
+
+  await $.command.run(cmd('sample'))
+  const ui2 = await band($, SURFACE)
+  await ui2.press({ key: 'dismiss' })
+  await ui2.unmount()
+  expect((rig.store.get('notes') as unknown[]).length).toBe(1)
 })
 
 test('a second note waits behind the first, Next note switches, and nothing is checked while both slots are full', async ($, on) => {
@@ -427,6 +446,8 @@ if (shape.explain !== null) {
     await ui.unmount()
     expect(await hasNote($)).toBe(false)
     expect(rig.store.get('ignoredInARow')).toBe(0)
+    // Both presses, in order, on the note's own entry in the log.
+    expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual([label, 'Close'])
   })
 
   test(`the action sends the ${label} details with the note`, async ($, on) => {
@@ -461,6 +482,7 @@ if (shape.knownLabel !== null) {
     await ui.unmount()
     expect(await hasNote($)).toBe(false)
     expect(rig.store.get('understood')).toEqual(['Effort lowered'])
+    expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual([shape.knownLabel])
     await turn($, rig, 't2', N)
     expect(rig.calls.prompts[1]).toMatch(/already understand these[^\n]*:\n- Effort lowered/)
     expect(await hasNote($)).toBe(false)

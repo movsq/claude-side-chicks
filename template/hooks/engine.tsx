@@ -87,10 +87,10 @@ type Check = {
 
 // A note in the band, with whether its explainer is open (the person opened it, so Dismiss then counts as no ignore) and
 // whether /<name> sample put it there (a sample is nobody's advice: dismissing one counts as nothing either).
-type Pinned = { note: Note; isExpanded: boolean; isSample: boolean }
+type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: number }
 
 // A note a fork wrote, with when and what became of it ('shown', or why it never reached the band).
-type Logged = { at: number; outcome: Check['outcome']; note: Note }
+type Logged = { at: number; outcome: Check['outcome']; note: Note; did?: string[] }
 
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
 type State = {
@@ -214,6 +214,14 @@ async function logNote($: EngineInterface, entry: Logged) {
   await $.store.set('notes', [...list, entry].slice(-NOTES_KEPT))
 }
 
+// The button the person pressed, written onto the entry that note was logged under: /<name> notes then says what became of
+// each one, not only whether it reached the band. A sample has no entry (`loggedAt` undefined) and records nothing.
+async function mark($: EngineInterface, at: number | undefined, label: string) {
+  if (at === undefined) return
+  const kept = await readLog($)
+  await $.store.set('notes', kept.map(e => (e.at === at ? { ...e, did: [...(e.did ?? []), label] } : e)))
+}
+
 async function readLog($: EngineInterface): Promise<Logged[]> {
   const raw = await $.store.get('notes').catch(() => undefined)
   return (Array.isArray(raw) ? raw : []).filter(
@@ -267,7 +275,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     if (outcome !== 'shown' || found === null) return
     await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
     // Behind whatever the band already shows: the person keeps reading the note they were on, with 1/2 to say one more waits.
-    st.band.push({ note: found, isExpanded: false, isSample: false })
+    st.band.push({ note: found, isExpanded: false, isSample: false, loggedAt: startedAt })
     $.ui.invalidate('ui.render')
   } finally {
     st.isChecking = false
@@ -306,18 +314,21 @@ async function resetBackoff($: EngineInterface) {
 }
 
 // Learn more: the explainer opens in the band; the note stays (with the action under it) and counts as used.
-async function expand(st: State, $: EngineInterface) {
+async function expand(st: State, shape: Shape, $: EngineInterface) {
   const pinned = st.band[st.at]
   if (pinned !== undefined) pinned.isExpanded = true
   $.ui.invalidate('ui.render')
   await resetBackoff($)
+  if (shape.explain !== null) await mark($, pinned?.loggedAt, shape.explain.label)
 }
 
 // Know this already: never flag the topic again, in any session.
-async function understand(st: State, $: EngineInterface, note: Note) {
+async function understand(st: State, shape: Shape, $: EngineInterface, note: Note) {
+  const at = st.band[st.at]?.loggedAt
   await engaged(st, $)
   const list = await readKnown($, 'understood')
   await $.store.set('understood', [...list, note.topic].slice(-KNOWN_MAX))
+  if (shape.knownLabel !== null) await mark($, at, shape.knownLabel)
 }
 
 // Dismiss: nothing else clears a note, so this is the ignore the backoff counts — unless the explainer was open, which already
@@ -326,6 +337,7 @@ async function dismiss(st: State, shape: Shape, $: EngineInterface) {
   const pinned = st.band[st.at]
   const counts = pinned !== undefined && !pinned.isExpanded && !pinned.isSample
   drop(st, $)
+  await mark($, pinned?.loggedAt, pinned?.isExpanded === true ? 'Close' : 'Dismiss')
   if (!counts) return
   const n = num(await $.store.get('ignoredInARow')) + 1
   await $.store.set('ignoredInARow', n)
@@ -333,7 +345,9 @@ async function dismiss(st: State, shape: Shape, $: EngineInterface) {
 }
 
 async function act(st: State, shape: Shape, $: EngineInterface, note: Note) {
+  const at = st.band[st.at]?.loggedAt
   await engaged(st, $)
+  await mark($, at, shape.action.label)
   const ask = shape.action.prompt(note)
   const box = await $.prompt.read().catch(() => undefined)
   const draft = box?.text.trim() ?? ''
@@ -348,7 +362,8 @@ async function listNotes(shape: Shape, $: EngineInterface) {
   const lines = kept.slice(-NOTES_SHOWN).reverse().map(e => {
     const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
     const more = e.note.explain === undefined ? '' : ' · came with details'
-    return `- ${when(e.at)} · ${e.note.topic}${why}${more}\n  ${e.note.note}`
+    const did = e.did === undefined || e.did.length === 0 ? '' : ` · pressed ${e.did.join(' → ')}`
+    return `- ${when(e.at)} · ${e.note.topic}${why}${more}${did}\n  ${e.note.note}`
   })
   return [
     `${Math.min(NOTES_SHOWN, kept.length)} of ${kept.length} notes kept, newest first (/${shape.name} keeps ${NOTES_KEPT}):`,
@@ -467,10 +482,10 @@ export function hooks(on: On, shape: Shape) {
     const explainer = shape.explain !== null && note.explain !== undefined ? note.explain : undefined
     const buttons: { key: string; label: string; onPress: () => unknown }[] = []
     if (!isExpanded && explainer !== undefined && shape.explain !== null) {
-      buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expand(st, $) })
+      buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expand(st, shape, $) })
     }
     if (!isExpanded && shape.knownLabel !== null) {
-      buttons.push({ key: 'known', label: shape.knownLabel, onPress: () => understand(st, $, note) })
+      buttons.push({ key: 'known', label: shape.knownLabel, onPress: () => understand(st, shape, $, note) })
     }
     if (isExpanded || explainer === undefined) {
       buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, note) })

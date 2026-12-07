@@ -98,6 +98,9 @@ surfaces, prompt box) through `claude-code/testing`.
   a note without its buttons under `hasSurvey` was tried and dropped as pointless.
 - Every note a fork writes goes to `$.store` (`notes`, last 100) with its outcome, `duplicate` and `stale` ones included: a note
   is never lost because the band didn't show it. `/<mod> notes` prints the last 10, newest first.
+- Each button the person presses is written onto that note's entry (`did`, in order: the explainer's label, the understood
+  label, the action's label, `Dismiss` or `Close`), so the log says what became of a note, not only whether it reached the
+  band. The band's note carries `loggedAt` to find its entry; a sample has none and records nothing.
 - The action button's prompt gets the whole note, `explain` included (the shapes append it): the fork wrote the details in a
   reply of its own, so the main thread has never seen them.
 - you-should-know's `look` rules borrow ideas from Claude Code's built-in You should know prompt, rewritten: never paste

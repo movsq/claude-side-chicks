@@ -36,7 +36,8 @@ notes; this mod brings the same idea to the desktop app.
   note — its button, **I know this**, or opening the details — resets that.
 - It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
 - No note is ever lost: every one a check writes is logged, including the ones the band never showed (a repeat of an earlier
-  topic, or one that arrived after you had moved on). `/<mod> notes` lists the last 10, and the last 100 are kept.
+  topic, or one that arrived after you had moved on). `/<mod> notes` lists the last 10, and the last 100 are kept. Each entry
+  also records the buttons you pressed on it, in order — `pressed Show more → Discuss in chat`.
 
 ## Effort and the cache
 
@@ -88,7 +89,7 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
 | `/<mod> sample` | Shows the mod's sample note, to see the look. Costs nothing. Run it twice for two notes, to see the `1/2` counter and **Next note**. |
-| `/<mod> notes` | Lists the last 10 notes it wrote, newest first, with the ones it never showed and why. |
+| `/<mod> notes` | Lists the last 10 notes it wrote, newest first: the ones it never showed and why, and which buttons you pressed on each. |
 
 When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the buttons.
 you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or **Dismiss** (just
