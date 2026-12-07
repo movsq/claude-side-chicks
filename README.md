@@ -98,6 +98,28 @@ wrote them) and **Close** under them. are-you-sure works the
 same way: its details say what Claude claimed, what being wrong would cost and how to check, and **Ask it** under them
 puts the question in your prompt box.
 
+### Keeping a note on screen while Claude asks you something
+
+The desktop app's **next-step box** — the small box with reply buttons under the last reply, the one a turn often ends
+with — takes the band's row. While it waits for your click the note is off screen; your next message brings it back.
+Claude's other way of asking, the `AskUserQuestion` panel with its options and Submit, leaves the note alone.
+
+This cannot be fixed in a mod. While the box is open the app still asks the mod to draw (`hasSurvey` false, twelve rows
+free) and a draw follows every `ui.render` invalidate within two milliseconds — the app mounts none of them, with a
+changing row key or without. So ask Claude for the other one. Put this in your `~/.claude/CLAUDE.md`:
+
+```markdown
+## Asking me things (Claude Code desktop app)
+
+When you need a decision from me, ask with the `AskUserQuestion` tool — the panel with options — not with `wrap_up`'s
+`ask`/`actions`, the next-step box with reply buttons. That box takes the row in the band above the prompt, so a side
+note from one of my mods is off screen while it sits there; the panel leaves it alone. With nothing pending, `wrap_up`
+draws no box at all, so keep it to the recap.
+```
+
+Nothing is lost either way: the note stays in the band until you press one of its buttons, and `/<mod> notes` has every
+note the mod ever wrote, shown or not.
+
 ## Make your own
 
 Every mod here is the same engine plus one file, `hooks/shape.ts`, that says what to look for, when to check and what the
