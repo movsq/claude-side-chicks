@@ -28,8 +28,7 @@ notes; this mod brings the same idea to the desktop app.
   don't count.
 - you-should-know waits at least 10 minutes between mid-turn checks, and any number fit in one turn, so a 40-minute turn
   gets a few, plus one at its end to see the final reply. After 10 minutes, a turn end checks whatever short turns left
-  unchecked. The minutes count model requests and the time between turns, not tools or prompts inside a turn, so a
-  9-minute script doesn't use them up. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a
+  unchecked. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a
   prompt, answering Claude's question or starting a new turn doesn't clear it.
 - Claude's next-step box (the one with reply buttons) hides the note while it is open. The app does that, not the mod.
   Your next message brings the note back, and the note is in `/<mod> notes` either way.
@@ -62,7 +61,6 @@ against Claude Code 2.1.337:
 - **A time gap:** the built-in checks every 6 requests of a turn whatever the clock says, and goes quiet for the rest
   of the turn once it has shown a note. Here mid-turn checks are at least 10 minutes apart, and a long turn (30–40
   minutes) can still get a few. A mid-turn check never sees the final reply, so a long turn gets another at its end.
-  The minutes leave out the time a turn waits on tools or on you.
 - **Dismiss as the ignore:** a note stays until you press a button, so you can type past it and deal with it later
   without the mod backing off. And when it would back off, it asks first.
 
@@ -172,7 +170,7 @@ The fields in [`template/hooks/shape.ts`](template/hooks/shape.ts) are commented
 | `tags` | The label shown before the note, what it means (told to the model) and its colour. |
 | `maxWords`, `noteStyle` | How long the note may be and how it's written. |
 | `everyRequests`, `turnEndMin` | Check mid-turn once N model requests ran since the last check, and/or at turn end once N did or the turn itself ran N (`null` turns either off). |
-| `minGapMinutes` | Minutes (requests and time between turns, not tools) before a mid-turn check, and after which a turn end checks any leftovers; any number per turn. `null` for at most one check per turn. |
+| `minGapMinutes` | Minutes before a mid-turn check, and after which a turn end checks any leftovers; any number per turn. `null` for at most one check per turn. |
 | `skipSurfaces` | Surfaces to stay out of, e.g. `['terminal']`. |
 | `action` | A button's label and the text it puts in the prompt box. |
 | `explain` | `null`, or a **Show more**-style button: the side check also writes an explainer of up to `maxWords` words in `style`, shown in the band when pressed, with the `action` button under it. |

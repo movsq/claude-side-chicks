@@ -16,9 +16,9 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // where a long turn's summary and its passing decisions are). Either can be null (off). shape.minGapMinutes null: at most one
 // check per turn. Else any number per turn, a mid-turn one only that many minutes after the last check, and once that many
 // minutes passed a turn end checks whatever is unchecked, however little: leftovers of short turns don't wait for the count.
-// Minutes on the session's own clock (activeNow): it runs while main-loop requests run and between turns, not between the
-// requests of a turn (tools, subagents, permission prompts, question panels), so a 9-minute script doesn't count as time
-// passing. A turn end that finds a check still running waits for it, then decides.
+// Wall-clock minutes ($.clock.now()). A clock that left out the time between a turn's requests (tools, prompts) was tried:
+// replayed on the owner's transcripts it changed ~3% of checks, since the counts decide almost all of them. A turn end that
+// finds a check still running waits for it, then decides.
 // Not the built-in You should know mod's timing (Claude Code 2.1.337): that one checks only at a turn's own 7th, 13th …
 // request (index % 6, counted from 0 in each turn), until it shows a note, and never at turn end. Ours counts across turns so
 // short turns add up, and checks at turn end so the fork sees the final reply (<last_reply>).
@@ -59,9 +59,9 @@ export type Shape = {
   // Check at turn end when at least N requests ran since the last check, or the turn itself ran N, so a long turn's final reply
   // is always read (null = never at turn end).
   turnEndMin: number | null
-  // null: at most one check per turn. Else minutes on the session's clock (requests and the time between turns; not tools or
-  // prompts inside a turn): a mid-turn check needs this many since the last check started, and once this many passed a turn
-  // end checks whatever is unchecked. Any number of checks per turn: a 40-minute turn gets one every so often.
+  // null: at most one check per turn. Else minutes: a mid-turn check needs this many since the last check started, and once
+  // this many passed a turn end checks whatever is unchecked. Any number of checks per turn: a 40-minute turn gets one every
+  // so often.
   minGapMinutes: number | null
   // Leave sessions drawn on these surfaces alone, e.g. ['terminal'] where a built-in mod already does the job.
   skipSurfaces: string[]
@@ -127,15 +127,11 @@ type State = {
   isChecking: boolean
   // A turn end that came while a check was running: decided once that one is done (closeTurn).
   pendingEnd: TurnEnd | undefined
-  // Main-loop requests since the last check (or skip), across turns; the turn that last had one; and when it started, on the
-  // session's clock (activeNow, shape.minGapMinutes).
+  // Main-loop requests since the last check (or skip), across turns; the turn that last had one; and when it started, in
+  // $.clock.now()'s milliseconds (shape.minGapMinutes).
   unchecked: number
   checkedTurn: string | undefined
   lastCheckAt: number | undefined
-  // The session's clock: $.clock.now() less excludedMs, the time between the requests of a turn. stepEndAt: when the turn's
-  // last main-loop request ended (wall clock), until the next one starts or the turn ends.
-  excludedMs: number
-  stepEndAt: number | undefined
   // The turn the main loop is in and how many requests it ran (turnEndMin).
   turnId: string | undefined
   turnRequests: number
@@ -159,8 +155,6 @@ const fresh = (): State => ({
   unchecked: 0,
   checkedTurn: undefined,
   lastCheckAt: undefined,
-  excludedMs: 0,
-  stepEndAt: undefined,
   turnId: undefined,
   turnRequests: 0,
   model: undefined,
@@ -324,7 +318,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
   try {
     // Too soon after the last check: the requests stay counted, and the next request or turn end asks again. Turn ends don't
     // wait for the gap here (endDue weighs it).
-    const now = await activeNow(st, $)
+    const now = await clockNow($)
     const gap = shape.minGapMinutes === null || trigger === 'end' ? 0 : shape.minGapMinutes * 60_000
     if (st.lastCheckAt !== undefined && now - st.lastCheckAt < gap) return
     st.lastCheckAt = now
@@ -388,20 +382,15 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
   }
 }
 
-const wallNow = ($: EngineInterface) => $.clock.now().catch(() => Date.now())
-
-// The session's clock, in ms: wall time less the gaps between the requests of a turn.
-async function activeNow(st: State, $: EngineInterface) {
-  return (await wallNow($)) - st.excludedMs
-}
+const clockNow = ($: EngineInterface) => $.clock.now().catch(() => Date.now())
 
 // Whether a turn end checks: turnEndMin requests since the last check or in the turn itself, or (with minGapMinutes) that many
-// minutes on the session's clock since the last check and anything unchecked. No check yet in this session: the counts decide.
+// minutes since the last check and anything unchecked. No check yet in this session: the counts decide.
 async function endDue(st: State, shape: Shape, $: EngineInterface, end: TurnEnd) {
   if (shape.turnEndMin === null) return false
   if (st.unchecked >= shape.turnEndMin || end.requests >= shape.turnEndMin) return true
   if (shape.minGapMinutes === null || st.unchecked === 0 || st.lastCheckAt === undefined) return false
-  return (await activeNow(st, $)) - st.lastCheckAt >= shape.minGapMinutes * 60_000
+  return (await clockNow($)) - st.lastCheckAt >= shape.minGapMinutes * 60_000
 }
 
 // A turn ended: check it if endDue says so. A check running (often the turn's own mid-turn one, its fork racing the final
@@ -630,10 +619,6 @@ export function hooks(on: On, shape: Shape) {
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) return yield* next(e)
-    // Since this turn's previous request ended, tools, subagents, permission prompts or a question panel ran: off the clock.
-    const startAt = await wallNow($)
-    if (st.stepEndAt !== undefined) st.excludedMs += Math.max(0, startAt - st.stepEndAt)
-    st.stepEndAt = undefined
     if (st.turnId !== e.turnId) {
       st.turnId = e.turnId
       st.turnRequests = 0
@@ -645,20 +630,10 @@ export function hooks(on: On, shape: Shape) {
     if (shape.everyRequests !== null && st.unchecked >= shape.everyRequests) {
       void check(st, shape, $, 'step', e.turnId).catch(() => undefined)
     }
-    try {
-      return yield* next(e)
-    } finally {
-      st.stepEndAt = await wallNow($)
-    }
+    return yield* next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      // From the last request to the turn's end is inside the turn too; from here to the next turn's first request counts.
-      const now = await wallNow($)
-      if (st.stepEndAt !== undefined) st.excludedMs += Math.max(0, now - st.stepEndAt)
-      st.stepEndAt = undefined
-    }
     const result = await next(e)
     if (e.agentId === undefined && !e.isAborted && e.reason !== 'refusal' && shape.turnEndMin !== null) {
       const requests = st.turnId === e.turnId ? st.turnRequests : 0

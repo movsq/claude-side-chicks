@@ -70,8 +70,7 @@ const typed = { wait: false, origin: { kind: 'composer' } } as const
 // One typed prompt, then a turn of `requests` model requests; settles the unawaited checks after each request and at the end.
 // `step` names the main loop's model and effort on every request (default: a model that takes effort per message).
 // `time`: how far the clock moves before the turn (default GAP, so each turn may check as it did before the gap existed) and
-// after each request (default 0: between the requests of a turn, so off the session's clock). Time inside a request, which
-// is on it, can't be staged: the mock clock waits, in real time, for a hook still running.
+// after each request (default 0).
 async function turn(
   $: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {},
   step: { model?: string; effort?: 'high' | number } = {}, time: { before?: number; perRequest?: number } = {},
@@ -153,17 +152,20 @@ test('a check fires on schedule and logs its tokens', async ($, on) => {
 if (shape.minGapMinutes !== null && shape.everyRequests !== null) {
   const every = shape.everyRequests
   const steps = (rig: Rig) => triggers(rig).filter(t => t === 'step').length
-  test('a mid-turn check waits for the gap on the session clock: time between turns counts, between requests not', async ($, on) => {
+  test('a long turn gets a mid-turn check each time the gap has passed and enough requests ran; a quick one waits', async ($, on) => {
     const rig = engine(on, 'NONE')
     // No time passes: one mid-turn check, however many requests.
     await turn($, rig, 't1', 3 * every)
     expect(steps(rig)).toBe(1)
-    // Tools and prompts between a turn's requests take any time: still too soon.
-    await turn($, rig, 't2', 3 * every, {}, {}, { before: 0, perRequest: GAP })
-    expect(steps(rig)).toBe(1)
-    // The gap passed between turns: the next request that has enough behind it checks.
-    await turn($, rig, 't3', every)
-    expect(steps(rig)).toBe(2)
+    // A long turn: the gap passes every `every` requests, so it checks about that often.
+    await turn($, rig, 't2', 3 * every, {}, {}, { before: 0, perRequest: GAP / every })
+    expect(steps(rig)).toBeGreaterThanOrEqual(3)
+    // Right after a check, a new turn's requests wait for the gap, then check.
+    const before = steps(rig)
+    await turn($, rig, 't3', every, {}, {}, { before: 0 })
+    expect(steps(rig)).toBe(before)
+    await turn($, rig, 't4', every)
+    expect(steps(rig)).toBe(before + 1)
   })
 
   if (shape.turnEndMin !== null) {
@@ -198,15 +200,15 @@ if (shape.minGapMinutes !== null && shape.everyRequests !== null) {
     })
 
     if (min > 2 && every > 2) {
-      test('once the gap passed on the session clock, a turn end checks whatever is unchecked', async ($, on) => {
+      test('once the gap passed, a turn end checks whatever is unchecked', async ($, on) => {
         const rig = engine(on, 'NONE')
         await turn($, rig, 't1', min)
         expect(triggers(rig)).toEqual(['end'])
-        // Short turns soon after: they carry over. Time between their requests doesn't count.
+        // Short turns soon after: they carry over.
         await turn($, rig, 't2', 1, {}, {}, { before: 0 })
-        await turn($, rig, 't3', 1, {}, {}, { before: 0, perRequest: GAP })
+        await turn($, rig, 't3', 1, {}, {}, { before: 0 })
         expect(triggers(rig)).toEqual(['end'])
-        // The gap passed between turns: a one-request turn's end takes the leftovers.
+        // The gap passed: a one-request turn's end takes the leftovers.
         await turn($, rig, 't4', 1)
         expect(triggers(rig)).toEqual(['end', 'end'])
       })

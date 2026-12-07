@@ -81,8 +81,7 @@ surfaces, prompt box) through `claude-code/testing`.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - Requests since the last check carry over between turns. `minGapMinutes` null: at most one check per turn. Else any number
-  per turn, timed on the session's clock (`activeNow`: `$.clock.now()` less the time between the requests of a turn, so tools,
-  subagents, permission prompts and question panels don't count; requests and the time between turns do). Mid-turn: `everyRequests`
+  per turn, in wall-clock minutes (`$.clock.now()`). Mid-turn: `everyRequests`
   since the last check and `minGapMinutes` since it started; one that's too soon leaves the count alone, so the next request or
   turn end tries again. Turn end, any of: `turnEndMin` since the last check, `turnEndMin` in the turn itself (a mid-turn fork
   never sees the final reply), or `minGapMinutes` since the last check with anything unchecked (leftovers of short turns; no
@@ -90,11 +89,11 @@ surfaces, prompt box) through `claude-code/testing`.
   you-should-know: 18 mid-turn, 12 at turn end, 10 minutes (keep `everyRequests` above `turnEndMin`, or a turn of exactly
   `everyRequests` gets a mid-turn and an end check back to back). Raised from 12 / 6 on 2026-12-07: replayed on the owner's
   transcripts (dotware + sway-autotile, my-dots), 12 / 6 ran ~11 checks per active hour, 18 / 12 ~7.5–8 (the rules before
-  that day's turn-end changes: ~6). Most turns are 1–5 requests; 30+ is 3–4%. The turn-end rules and the clock without
-  in-turn gaps: the owner's call, 2026-12-07.
-- Time inside a request can't be staged in the tests: `mock.clock`'s `advance` and `settle` wait, in real time, for a hook still
-  running (a stub request that sleeps or awaits costs ~0.5–1 s each), and a test may not answer `clock.now` beside it. So the
-  clock's in-request part is unpinned; the gaps it drops and the time between turns are pinned.
+  that day's turn-end changes: ~6). Most turns are 1–5 requests; 30+ is 3–4%. The turn-end rules: the owner's call,
+  2026-12-07. A clock without the time between a turn's requests (tools, prompts) shipped in 17798f2 and was dropped the same
+  day: at 18 / 12 it changed ~3% of checks (the counts decide almost all), for code the tests couldn't fully reach.
+- The test kit can't stage time passing inside a hook: `mock.clock`'s `advance` and `settle` wait, in real time, for a hook
+  still running (a stub request that sleeps or awaits costs ~0.5–1 s each), and a test may not answer `clock.now` beside it.
 - A note stays in the band until a button clears it (action, understood, Dismiss). Typed prompts never clear one: a click on an
   answer button under the agent's question submits a prompt like any other, and the note has to survive it.
 - A note found while one is still in the band waits behind it: `BAND_MAX` (2) at once, one on screen with a `1/2` counter and a
