@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, TurnCompleteInput } from 'claude-code'
 
-import { instructions, lowEffortKeepsCache, parse, skipsAfter } from './engine'
+import { askAt, instructions, lowEffortKeepsCache, ownWords, parse, skipsAfter } from './engine'
 import { shape } from './shape'
 
 // The engine's tests, run against this folder's shape: the same file in every mod (./sync-engine, tests/run).
@@ -18,11 +18,17 @@ const N = shape.everyRequests ?? shape.turnEndMin ?? 1
 const TRIGGER = shape.everyRequests !== null ? 'step' : 'end'
 const SURFACES = (['desktop', 'terminal'] as const).filter(s => !shape.skipSurfaces.includes(s))
 const SURFACE = SURFACES[0] ?? 'desktop'
+// The shape's least time between checks, in ms (0: none, at most one check per turn instead).
+const GAP = (shape.minGapMinutes ?? 0) * 60_000
 
 // Stands in for the engine: prompts, requests and turns pass through, the fork answers `reply`, the store is a Map.
 const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
   const calls = {
     forks: 0, prompts: [] as string[], efforts: [] as (string | undefined)[], filled: [] as string[], usage: USAGE, reply,
+    // Runs while the fork is out, before it answers: what the person does in the meantime.
+    meanwhile: undefined as (() => Promise<unknown>) | undefined,
+    // Holds every store read until it resolves: lets two button presses overlap in the store.
+    gate: undefined as Promise<unknown> | undefined,
   }
   const store = new Map<string, unknown>()
   on('prompt.submit', (_, e) => ({ text: e.text }) as never)
@@ -31,13 +37,17 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
   })
   on('session.surfaces', () => ({ value: surfaces }) as never)
-  on('model.fork', (_, e) => {
+  on('model.fork', async (_, e) => {
     calls.forks += 1
     calls.prompts.push(e.prompt)
     calls.efforts.push(e.effort)
+    await calls.meanwhile?.()
     return { value: { isAnswered: true, text: calls.reply, usage: calls.usage } } as never
   })
-  on('store.get', (_, e) => ({ value: store.get(e.key) }) as never)
+  on('store.get', async (_, e) => {
+    await calls.gate
+    return { value: store.get(e.key) } as never
+  })
   on('store.set', (_, e) => {
     store.set(e.key, e.value)
     return { value: undefined } as never
@@ -58,16 +68,19 @@ const typed = { wait: false, origin: { kind: 'composer' } } as const
 
 // One typed prompt, then a turn of `requests` model requests; settles the unawaited checks after each request and at the end.
 // `step` names the main loop's model and effort on every request (default: a model that takes effort per message).
+// `time`: how far the clock moves before the turn (default GAP, so each turn may check as it did before the gap existed) and
+// after each request (default 0).
 async function turn(
   $: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {},
-  step: { model?: string; effort?: 'high' | number } = {},
+  step: { model?: string; effort?: 'high' | number } = {}, time: { before?: number; perRequest?: number } = {},
 ) {
+  await rig.clock.advance(time.before ?? GAP)
   await $.prompt.submit({ text: `prompt ${turnId}`, ...typed })
   for (let index = 0; index < requests; index++) {
     for await (const _ of $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: index + 1, ...step })) {
       // no chunks
     }
-    await rig.clock.advance(0)
+    await rig.clock.advance(time.perRequest ?? 0)
   }
   await $.turn.complete({
     answer: `final answer ${turnId}`, durationMs: 10, isAborted: false, turnId, reason: 'answer', usage: null, ...over,
@@ -124,7 +137,7 @@ test("backoff matches the built-in's: two ignores free, then 1, 2, 4 … up to 1
   expect([1, 2, 3, 4, 5, 6, 7, 8, 12].map(n => skipsAfter(s, n))).toEqual([0, 0, 1, 2, 4, 8, 16, 16, 16])
 })
 
-test('a check fires on schedule, at most once per turn, and logs its tokens', async ($, on) => {
+test('a check fires on schedule, once in a turn where no time passes, and logs its tokens', async ($, on) => {
   const rig = engine(on, 'NONE')
   await turn($, rig, 't1', 2 * N + 1)
   expect(rig.calls.forks).toBe(1)
@@ -132,6 +145,25 @@ test('a check fires on schedule, at most once per turn, and logs its tokens', as
   const log = rig.store.get('checks') as { trigger: string; outcome: string; cacheRead: number }[]
   expect(log).toEqual([expect.objectContaining({ trigger: TRIGGER, outcome: 'none', cacheRead: 166_766 })])
 })
+
+if (shape.minGapMinutes !== null && shape.everyRequests !== null) {
+  const every = shape.everyRequests
+  test('a long turn gets a check each time the gap has passed and enough requests ran; a quick one waits', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    // No time passes: one check, however many requests.
+    await turn($, rig, 't1', 3 * every)
+    expect(rig.calls.forks).toBe(1)
+    // A long turn: the gap passes every `every` requests, so it checks about that often.
+    await turn($, rig, 't2', 3 * every, {}, {}, { perRequest: GAP / every })
+    expect(rig.calls.forks).toBeGreaterThanOrEqual(3)
+    // Right after a check, a new turn waits for the gap, then checks.
+    const before = rig.calls.forks
+    await turn($, rig, 't3', every, {}, {}, { before: 0 })
+    expect(rig.calls.forks).toBe(before)
+    await turn($, rig, 't4', every)
+    expect(rig.calls.forks).toBe(before + 1)
+  })
+}
 
 if (shape.turnEndMin !== null) {
   const min = shape.turnEndMin
@@ -384,17 +416,137 @@ test('a survey holding the band hides the note, which is still there once it goe
   expect(await hasNote($)).toBe(true)
 })
 
-test("the fork gets the person's last typed messages as its language sample, slash commands left out", async ($, on) => {
+test("the fork's language sample is the person's first typed message that isn't a slash command", async ($, on) => {
   const rig = engine(on, 'NONE')
+  // A slash command first: no sample yet, the instruction alone.
+  await $.prompt.submit({ text: `/${shape.name} sample`, ...typed })
   await turn($, rig, 't1', N)
   expect(rig.calls.prompts[0]).toContain('<their_messages>\nprompt t1\n</their_messages>')
-  await $.prompt.submit({ text: '/you-should-know sample', ...typed })
+  expect(rig.calls.prompts[0]).not.toContain(`/${shape.name} sample`)
+  // Later messages (maybe a reply button's label, which arrives just like typing) leave it as it is.
   await turn($, rig, 't2', N)
-  expect(rig.calls.prompts[1]).toContain('<their_messages>\nprompt t1\nprompt t2\n</their_messages>')
-  expect(rig.calls.prompts[1]).not.toContain('/you-should-know sample')
+  expect(rig.calls.prompts[1]).toContain('<their_messages>\nprompt t1\n</their_messages>')
+  expect(rig.calls.prompts[1]).not.toContain('prompt t2')
+  // A slash command's own words count from three words on; a setting's value doesn't.
+  expect(ownWords('/code-review high the latest commits')).toBe('high the latest commits')
+  expect(ownWords('/review\nzkontroluj prosím ty změny')).toBe('zkontroluj prosím ty změny')
+  expect(ownWords('/model opus')).toBe('')
+  // Flags are left out: an English flag name says nothing about the language.
+  expect(ownWords('/code-review --fix zkontroluj ty změny')).toBe('zkontroluj ty změny')
+  expect(ownWords('/code-review high --fix -v --max-findings=5')).toBe('')
+  expect(ownWords('/')).toBe('')
+  expect(ownWords('  ahoj  ')).toBe('ahoj')
   // Without any, the instruction alone.
   expect(instructions(shape, [])).not.toContain('<their_messages>')
-  expect(instructions(shape, [], '', false, [], ['ahoj, jak to jde'])).toContain('<their_messages>\nahoj, jak to jde\n</their_messages>')
+  expect(instructions(shape, [], '', false, [], 'ahoj, jak to jde')).toContain('<their_messages>\nahoj, jak to jde\n</their_messages>')
+})
+
+test('a prompt sent while the fork runs leaves its note shown: it is paid for, and notes outlive prompts', async ($, on) => {
+  const rig = engine(on, NOTE)
+  // The fork answers only after the person sent another prompt.
+  rig.calls.meanwhile = () => $.prompt.submit({ text: 'sent meanwhile', ...typed })
+  await turn($, rig, 't1', N)
+  expect(outcomes(rig)).toEqual(['shown'])
+  expect(await hasNote($)).toBe(true)
+})
+
+test('/<name> off while the fork runs drops its note as muted, and unmuting shows nothing', async ($, on) => {
+  const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
+  rig.calls.meanwhile = () => $.command.run(cmd('off'))
+  await turn($, rig, 't1', N)
+  expect(outcomes(rig)).toEqual(['muted'])
+  await $.command.run(cmd('on'))
+  expect(await hasNote($)).toBe(false)
+  expect((rig.store.get('notes') as { outcome: string }[]).map(e => e.outcome)).toEqual(['muted'])
+})
+
+test('two Dismisses in a row count two ignores', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await turn($, rig, 't1', N)
+  rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Second thing', note: 'A newer note arrived.' })
+  await turn($, rig, 't2', N)
+  // Store reads held: the second Dismiss lands while the first still waits to read the count.
+  let open = () => {}
+  rig.calls.gate = new Promise<void>(resolve => { open = resolve })
+  const ui = await band($, SURFACE)
+  const first = ui.press({ key: 'dismiss' })
+  await rig.clock.advance(0)
+  const second = ui.press({ key: 'dismiss' })
+  await rig.clock.advance(0)
+  open()
+  rig.calls.gate = undefined
+  await Promise.all([first, second])
+  await ui.unmount()
+  expect(rig.store.get('ignoredInARow')).toBe(2)
+  expect(rig.store.get('skipsLeft')).toBe(skipsAfter(shape, 2))
+  // Two in a row is where the shape asks, if its askAt is 2.
+  expect(await hasNote($)).toBe(askAt(shape) === 2)
+})
+
+// Shows a note on a topic of its own (no duplicate) and dismisses it, `k` times, numbering topics from `from`.
+async function dismissInARow($: Engine, rig: Rig, k: number, from = 1) {
+  for (let i = from; i < from + k; i++) {
+    rig.calls.reply = JSON.stringify({ tag: TAG, topic: `Thing ${i}`, note: `Note number ${i}.` })
+    await turn($, rig, `d${i}`, N)
+    const ui = await band($, SURFACE)
+    await ui.press({ key: 'dismiss' })
+    await ui.unmount()
+  }
+}
+
+test('askAt dismissed in a row asks instead of guessing; Fewer notes (also 0) starts the backoff', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await dismissInARow($, rig, askAt(shape) - 1)
+  expect(await hasNote($)).toBe(false)
+  await dismissInARow($, rig, 1, askAt(shape))
+  const ui = await band($, SURFACE)
+  expect((await ui.find({ type: 'Box' }))?.text).toContain('Fewer notes from now on?')
+  expect(await ui.find({ key: 'mute' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'keep' })).not.toBe(undefined)
+  expect(await ui.find({ key: 'act' })).toBe(undefined)
+  await ui.press({ key: 'dismiss' })
+  await ui.unmount()
+  expect(await hasNote($)).toBe(false)
+  expect(rig.store.get('ignoredInARow')).toBe(askAt(shape) + 1)
+  expect(rig.store.get('skipsLeft')).toBe(skipsAfter(shape, askAt(shape) + 1))
+  const did = (rig.store.get('notes') as { did?: string[] }[]).at(-1)?.did
+  expect(did).toEqual(['Dismiss', 'Fewer notes'])
+})
+
+test('Keep them coming: no backoff, and Dismiss counts nothing for the rest of the session', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await dismissInARow($, rig, askAt(shape))
+  const ui = await band($, SURFACE)
+  await ui.press({ key: 'keep' })
+  await ui.unmount()
+  expect(rig.store.get('ignoredInARow')).toBe(0)
+  expect(rig.store.get('skipsLeft')).toBe(0)
+  const forks = rig.calls.forks
+  rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Later thing', note: 'Another note.' })
+  await turn($, rig, 'later', N)
+  expect(rig.calls.forks).toBe(forks + 1)
+  const ui2 = await band($, SURFACE)
+  await ui2.press({ key: 'dismiss' })
+  await ui2.unmount()
+  expect(rig.store.get('ignoredInARow')).toBe(0)
+  expect((rig.store.get('notes') as { did?: string[] }[]).at(-2)?.did).toEqual(['Dismiss', 'Keep them coming'])
+})
+
+test('Mute this session: the band empties and no more checks run, as with /<name> off', async ($, on) => {
+  const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
+  await dismissInARow($, rig, askAt(shape))
+  const ui = await band($, SURFACE)
+  await ui.press({ key: 'mute' })
+  await ui.unmount()
+  expect(await hasNote($)).toBe(false)
+  const forks = rig.calls.forks
+  rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Later thing', note: 'Another note.' })
+  await turn($, rig, 'later', N)
+  expect(rig.calls.forks).toBe(forks)
+  expect((await $.command.run(cmd(''))).text).toContain('Muted in this session')
+  expect(rig.store.get('ignoredInARow')).toBe(0)
 })
 
 test('a sample is inert: no button on it touches understood, the backoff or the log', async ($, on) => {

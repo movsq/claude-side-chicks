@@ -28,6 +28,7 @@ export const shape: Shape = {
 
   everyRequests: null,
   turnEndMin: 1,
+  minGapMinutes: null,
   skipSurfaces: [],
 
   action: {

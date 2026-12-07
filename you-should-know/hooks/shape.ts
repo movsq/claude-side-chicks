@@ -39,8 +39,9 @@ export const shape: Shape = {
   noteStyle:
     'one or two plain sentences that give enough context to judge it cold: name the actual thing, use no term the agent coined, and say who decided it: we, Claude, or you',
 
-  everyRequests: 6,
-  turnEndMin: 3,
+  everyRequests: 12,
+  turnEndMin: 6,
+  minGapMinutes: 10,
   skipSurfaces: ['terminal'],
 
   action: {
