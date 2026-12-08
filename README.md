@@ -22,7 +22,7 @@ notes; this mod brings the same idea to the desktop app.
 ## How a check works
 
 - A check is one extra model call, a *fork*, that resends the conversation exactly as Claude last sent it, so the API
-  serves it from the prompt cache, and adds a short question, at low effort where that keeps the cache (see below). It answers `NONE` or one note in at most 50–60 words.
+  serves it from the prompt cache, and adds a short question (see below for effort). It answers `NONE` or one note in at most 50–60 words.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count.
@@ -66,13 +66,15 @@ against Claude Code 2.1.337:
 
 ## Effort and the cache
 
-A check asks for low effort only when the session's model can change effort per message. In Claude Code 2.1.336 those
-models are Fable 5.1, Fable 5.2, Mythos 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5, on the Anthropic API. There the effort is
-sent after the question, so the whole conversation still comes from the cache.
+Both mods think as hard as your session does (`effort: 'session'` in `shape.ts`). Most of a check's cost is reading the
+conversation from the cache, which effort doesn't change; on six replayed are-you-sure checks the session's effort cost
+6–25% more per check than low, took 8–22 s instead of 6–12 s, and found one sound note that low missed.
 
-On every other model the effort is one setting for the whole request, and a check at a lower level than the session's
-would write the whole conversation to the cache again. So there a check runs at the session's own effort and is told to
-answer without thinking it over. It still reads the cache, but at a high session effort it can take longer.
+A shape can set `effort: 'low'` instead (the template does). A check then asks for low effort only when the session's model
+can change effort per message. In Claude Code 2.1.336 those models are Fable 5.1, Fable 5.2, Mythos 5.2, Opus 5.5, Sonnet
+5.5 and Haiku 5.5, on the Anthropic API. There the effort is sent after the question, so the whole conversation still comes
+from the cache. On every other model the effort is one setting for the whole request, and a lower level would write the
+whole conversation to the cache again, so there a check runs at the session's own effort.
 
 On Bedrock, Vertex, Foundry or a gateway, effort is never per message either. If a low-effort check writes more to the
 cache than it reads, the mod stops asking for low effort for the rest of the session, so usually only one check pays for the

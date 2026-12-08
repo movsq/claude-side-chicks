@@ -408,6 +408,7 @@ test('/<name> off mutes this session only, saving nothing; status sums the token
   const text = (await $.command.run(cmd(''))).text ?? ''
   expect(text).toContain('On. Last 2 checks')
   expect(text).toContain('334k cache read')
+  expect(text).toContain(shape.effort === 'low' ? 'Effort: 2 low, 0 at the session' : 'Effort: 0 low, 2 at the session')
   expect(text).toContain(`/${shape.name} off`)
 })
 
@@ -490,7 +491,7 @@ test("the fork's language sample is the person's first typed message that isn't 
   expect(ownWords('  ahoj  ')).toBe('ahoj')
   // Without any, the instruction alone.
   expect(instructions(shape, [])).not.toContain('<their_messages>')
-  expect(instructions(shape, [], '', false, [], 'ahoj, jak to jde')).toContain('<their_messages>\nahoj, jak to jde\n</their_messages>')
+  expect(instructions(shape, [], '', [], 'ahoj, jak to jde')).toContain('<their_messages>\nahoj, jak to jde\n</their_messages>')
 })
 
 test('a prompt sent while the fork runs leaves its note shown: it is paid for, and notes outlive prompts', async ($, on) => {
@@ -660,16 +661,22 @@ test('low effort only on models that take effort per message', () => {
   }
 })
 
-test('the fork asks for low effort on a per-message model, else runs at the session level and asks for haste', async ($, on) => {
+// The effort each logged check ran at, skipped ones left out.
+const efforts = (rig: Rig) =>
+  ((rig.store.get('checks') ?? []) as { outcome: string; effort?: string }[]).filter(c => c.outcome !== 'skipped').map(c => c.effort)
+
+// A shape at 'low' asks for it on a per-message model only; at 'session' the fork never names an effort. Neither is told to hurry.
+test('the fork runs at the effort the shape picks, never told to hurry, and the log says which', async ($, on) => {
   const rig = engine(on, 'NONE')
+  const low = shape.effort === 'low' ? 'low' : undefined
   await turn($, rig, 't1', N)
-  expect(rig.calls.efforts).toEqual(['low'])
-  expect(rig.calls.prompts[0]).not.toContain('without thinking it over')
+  expect(rig.calls.efforts).toEqual([low])
   await turn($, rig, 't2', N, {}, { model: 'claude-opus-5' })
-  expect(rig.calls.efforts).toEqual(['low', undefined])
-  expect(rig.calls.prompts[1]).toContain('without thinking it over')
+  expect(rig.calls.efforts).toEqual([low, undefined])
   await turn($, rig, 't3', N, {}, { effort: 7 })
-  expect(rig.calls.efforts).toEqual(['low', undefined, undefined])
+  expect(rig.calls.efforts).toEqual([low, undefined, undefined])
+  expect(rig.calls.prompts.every(p => !/without thinking|straight away/.test(p))).toBe(true)
+  expect(efforts(rig)).toEqual([low ?? 'session', 'session', 'session'])
 })
 
 test('a low-effort fork that writes more to the cache than it reads stops low effort for the session', async ($, on) => {
@@ -677,11 +684,11 @@ test('a low-effort fork that writes more to the cache than it reads stops low ef
   rig.calls.usage = { ...USAGE, cache_read_input_tokens: 20_000, cache_creation_input_tokens: 150_000 }
   await turn($, rig, 't1', N)
   await turn($, rig, 't2', N)
-  expect(rig.calls.efforts).toEqual(['low', undefined])
+  expect(rig.calls.efforts).toEqual([shape.effort === 'low' ? 'low' : undefined, undefined])
 })
 
 test('instructions and parse: the explainer only when the shape asks for one; understood topics are listed', async () => {
-  const text = instructions(shape, [], '', false, ['Known thing'])
+  const text = instructions(shape, [], '', ['Known thing'])
   expect(text).toContain('already understand these')
   expect(text).toContain('- Known thing')
   expect(instructions(shape, [])).not.toContain('already understand')

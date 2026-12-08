@@ -58,4 +58,7 @@ export const shape: Shape = {
 
   freeIgnores: 2,
   skipCap: 16,
+
+  // Judging whether a claim is backed is where thinking pays: at the session's effort for good (the owner's call, 2026-12-08).
+  effort: 'session',
 }

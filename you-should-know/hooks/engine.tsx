@@ -4,8 +4,9 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // What a mod looks for, when it runs and what its button does is its shape.ts; this file is how.
 //
 // A side check over the conversation: one $.model.fork, as the main thread last sent it, so the API serves it from the prompt
-// cache. At low effort only on a model that takes effort per message (lowEffortKeepsCache); elsewhere a level other than the
-// session's would write the whole conversation to the cache again, so the fork runs at the session's level and is asked for haste. It answers NONE or one note; the note sits in the band above the prompt
+// cache. At the session's own effort, or with shape.effort 'low' at low effort where the model takes effort per message
+// (lowEffortKeepsCache); elsewhere a level other than the session's would write the whole conversation to the cache again, so
+// there it runs at the session's level too. It answers NONE or one note; the note sits in the band above the prompt
 // until a button clears it: the action (puts a prompt in the prompt box), the understood button, or Dismiss. Nothing else takes a
 // note away — typed prompts, answered questions and new turns all leave it where it is.
 // A note found while one is still in the band waits behind it: the band holds BAND_MAX of them, shows one at a time with a 1/2
@@ -78,6 +79,9 @@ export type Shape = {
   // Dismissed notes in a row before the backoff starts skipping checks, and the most checks it skips in a row.
   freeIgnores: number
   skipCap: number
+  // 'session': the fork thinks at the main thread's effort. 'low': at low effort where that keeps the cache
+  // (lowEffortKeepsCache, no numeric session effort, no miss yet this session), else at the session's.
+  effort: 'low' | 'session'
 }
 
 const KNOWN_MAX = 40
@@ -95,6 +99,8 @@ type Check = {
   // stale: the band filled up while the fork ran; muted: /<name> off came in while it ran.
   outcome: 'shown' | 'none' | 'duplicate' | 'stale' | 'muted' | 'skipped' | 'failed'
   ms: number
+  // The effort the fork ran at: 'low' when it asked for low, 'session' when it named none. Not on skipped checks.
+  effort?: 'low' | 'session'
   input?: number
   output?: number
   cacheRead?: number
@@ -206,11 +212,10 @@ const language = (shape: Shape, theirs: string) => {
 }
 
 export const instructions = (
-  shape: Shape, known: string[], reply = '', isHasty = false, understood: string[] = [], theirs = '',
+  shape: Shape, known: string[], reply = '', understood: string[] = [], theirs = '',
 ) =>
   [
     'Stop being the assistant for this one reply: you are now a side reviewer reading the conversation above. Use no tools.',
-    isHasty ? 'Answer straight away, without thinking it over.' : '',
     reply.trim() === ''
       ? ''
       : "The main agent's last reply, written after the request you are reading, so it is not in the conversation above:\n"
@@ -338,12 +343,14 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     }
     const known = await readKnown($)
     const understood = await readKnown($, 'understood')
-    const isLow = !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined && lowEffortKeepsCache(st.model)
-    const prompt = instructions(shape, known, lastReply, !isLow, understood, st.theirs)
+    const isLow = shape.effort === 'low' && !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined
+      && lowEffortKeepsCache(st.model)
+    const effort = isLow ? 'low' : 'session'
+    const prompt = instructions(shape, known, lastReply, understood, st.theirs)
     const reply = await $.model.fork(isLow ? { prompt, effort: 'low' } : { prompt })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
-      await log($, { at: startedAt, trigger, outcome: 'failed', ms })
+      await log($, { at: startedAt, trigger, outcome: 'failed', ms, effort })
       return
     }
     const u = reply.usage
@@ -371,7 +378,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     }
     // Queued now, before any await, so a button pressed on the new note marks an entry that already exists.
     const noted = found === null ? undefined : logNote($, { at: startedAt, outcome, note: found }).catch(() => undefined)
-    await log($, { at: startedAt, trigger, outcome, ms, ...tokens })
+    await log($, { at: startedAt, trigger, outcome, ms, effort, ...tokens })
     await noted
     if (outcome === 'shown' && found !== null) await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
   } finally {
@@ -549,12 +556,16 @@ async function status(st: State, shape: Shape, $: EngineInterface) {
   const forks = checks.filter(c => c.outcome !== 'skipped')
   const sum = (k: 'input' | 'output' | 'cacheRead' | 'cacheWrite') => forks.reduce((n, c) => n + num(c[k]), 0)
   const k = (n: number) => `${Math.round(n / 1000)}k`
+  // Checks logged before the effort was recorded carry none and aren't counted here.
+  const low = forks.filter(c => c.effort === 'low').length
+  const session = forks.filter(c => c.effort === 'session').length
   return [
     `${state}. Last ${checks.length} checks: ${checks.filter(c => c.outcome === 'shown').length} shown,`,
     `${checks.filter(c => c.outcome === 'skipped').length} skipped by the backoff. Tokens over ${forks.length} forks:`,
     `${k(sum('cacheRead'))} cache read, ${k(sum('cacheWrite'))} cache write, ${sum('input')} uncached in, ${sum('output')} out.`,
+    low + session === 0 ? '' : `Effort: ${low} low, ${session} at the session's.`,
     `${(await readLog($)).length} notes kept. /${shape.name} off | on (this session) | sample | notes`,
-  ].join(' ')
+  ].filter(part => part !== '').join(' ')
 }
 
 // Called from register.tsx (the engine wants `register` declared there as a plain function): adds every hook to `on`.

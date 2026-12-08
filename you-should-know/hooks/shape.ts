@@ -73,4 +73,8 @@ export const shape: Shape = {
 
   freeIgnores: 2,
   skipCap: 16,
+
+  // On trial from 2026-12-08: was 'low'. It runs far more often than are-you-sure, so compare the checks' cost and notes
+  // (/you-should-know shows the effort split) before keeping it.
+  effort: 'session',
 }

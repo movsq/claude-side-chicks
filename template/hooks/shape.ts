@@ -3,8 +3,8 @@ import type { Shape } from './engine'
 // The part of the mod you shape. Start a new mod with `./new-mod <name>` at the repo root (it copies template/ and sets the
 // name), then edit this file. engine.tsx is shared by every mod: leave it alone, or change template/'s and run ./sync-engine.
 //
-// The fork reads the whole conversation as Claude last sent it, at low effort, and answers NONE or one note. What it sees,
-// in order: the engine's opening ("you are now a side reviewer … use no tools"), your `look` lines, the NONE rule, the JSON
+// The fork reads the whole conversation as Claude last sent it, at the effort `effort` picks, and answers NONE or one note.
+// What it sees, in order: the engine's opening ("you are now a side reviewer … use no tools"), your `look` lines, the NONE rule, the JSON
 // format built from `tags`, `maxWords` and `noteStyle`, and the topics it already flagged.
 
 export const shape: Shape = {
@@ -50,4 +50,11 @@ export const shape: Shape = {
 
   freeIgnores: 2,
   skipCap: 16,
+
+  // How hard the fork thinks. 'session': as hard as the main conversation. 'low': low effort where the model takes effort per
+  // message (elsewhere the session's: another level would rewrite the cache). Low saves little: a fork's cost is mostly the
+  // cache read of the conversation, and its output ~5% of it at low. Measured 2026-12-08 on 6 replayed are-you-sure checks:
+  // the session's effort cost 6–25% more per check, took 8–22 s instead of 6–12 s, and found one sound note low missed.
+  // The template stays at 'low' so engine.test.tsx covers that path in tests/run; the mods run at 'session'.
+  effort: 'low',
 }
