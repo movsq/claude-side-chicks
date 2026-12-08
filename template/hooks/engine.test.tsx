@@ -729,6 +729,26 @@ if (shape.explain !== null) {
     expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual([label, 'Close'])
   })
 
+  test(`Back folds the ${label} explainer away, and a Dismiss after it is no ignore`, async ($, on) => {
+    const rig = engine(on, NOTE_X)
+    rig.store.set('ignoredInARow', 5)
+    await turn($, rig, 't1', N)
+    const ui = await band($, SURFACE)
+    expect(await ui.find({ key: 'back' })).toBe(undefined)
+    await ui.press({ key: 'learn' })
+    await ui.press({ key: 'back' })
+    expect((await ui.find({ type: 'Box' }))?.text).not.toContain('Replies come faster.')
+    expect(await ui.find({ key: 'back' })).toBe(undefined)
+    expect(await ui.find({ key: 'learn' })).not.toBe(undefined)
+    expect(await ui.find({ key: 'act' })).toBe(undefined)
+    expect((await ui.find({ key: 'dismiss' }))?.text).toBe('Dismiss')
+    await ui.press({ key: 'dismiss' })
+    await ui.unmount()
+    expect(await hasNote($)).toBe(false)
+    expect(rig.store.get('ignoredInARow')).toBe(0)
+    expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual([label, 'Back', 'Dismiss'])
+  })
+
   test(`the action sends the ${label} details with the note`, async ($, on) => {
     const rig = engine(on, NOTE_X)
     await turn($, rig, 't1', N)

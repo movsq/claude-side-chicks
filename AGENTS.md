@@ -107,7 +107,8 @@ surfaces, prompt box) through `claude-code/testing`.
   Next note button. No check starts while both slots are full, so no fork's answer is paid for and thrown away.
 - Backoff: Dismiss is the ignore it counts (nothing else clears a note); after `freeIgnores` dismissed in a row, skip 1, 2, 4 …
   `skipCap` checks. The action, the understood button and opening the explainer reset it, and Close on an open explainer counts
-  as neither.
+  as neither. Back folds the explainer away (the note as at first); a Dismiss on a note whose explainer was ever opened counts
+  as neither too.
 - At `askAt` (`freeIgnores`, at least 1) dismissed in a row the band asks instead of guessing (an `isAsk` entry in front):
   Mute this session (as `/<mod> off`), Keep them coming (count reset, Dismiss counts nothing for the rest of the session) or
   Fewer notes, which 0 also picks (the count goes one past `askAt`, so the backoff starts and it doesn't ask again until a
@@ -130,7 +131,7 @@ surfaces, prompt box) through `claude-code/testing`.
 - Every note a fork writes goes to `$.store` (`notes`, last 100) with its outcome, `duplicate` and `stale` ones included: a note
   is never lost because the band didn't show it. `/<mod> notes` prints the last 10, newest first.
 - Each button the person presses is written onto that note's entry (`did`, in order: the explainer's label, the understood
-  label, the action's label, `Dismiss` or `Close`), so the log says what became of a note, not only whether it reached the
+  label, `Back`, the action's label, `Dismiss` or `Close`), so the log says what became of a note, not only whether it reached the
   band. The band's note carries `loggedAt` to find its entry. `logNote` and `mark` rewrite the whole list, so both go through
   one queue (`inQueue(notesQueue, …)`), as do the backoff's read-modify-writes (`backoffQueue`: two quick Dismisses count two);
   two sessions writing in the same instant can still race. `/<mod> notes` prints local time.

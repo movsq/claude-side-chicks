@@ -107,10 +107,11 @@ type Check = {
   cacheWrite?: number
 }
 
-// A note in the band: whether its explainer is open (Dismiss, then labelled Close, is no ignore), whether /<name> sample put it
-// there (a sample is nobody's advice: no button on it touches the store), and the log entry it came from.
+// A note in the band: whether its explainer is open, whether it was ever opened (hasRead: Back closes it again, and a Dismiss
+// after that is no ignore either), whether /<name> sample put it there (a sample is nobody's advice: no button on it touches
+// the store), and the log entry it came from.
 // isAsk: not a note but the question after freeIgnores dismissed in a row (askFewer); loggedAt is then the dismissed note's.
-type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: number; isAsk?: boolean }
+type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: number; isAsk?: boolean; hasRead?: boolean }
 
 // A note a fork wrote: when, whether it reached the band ('shown', or why not), and the buttons pressed on it, in order.
 // `effort`: the effort of the check that wrote it, as in `checks` (which keeps fewer entries); none on notes logged before.
@@ -450,10 +451,21 @@ async function resetBackoff($: EngineInterface) {
 async function expand(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
   if (!st.band.includes(pinned) || pinned.isExpanded) return
   pinned.isExpanded = true
+  pinned.hasRead = true
   $.ui.invalidate('ui.render')
   if (pinned.isSample || shape.explain === null) return
   await resetBackoff($)
   await mark($, pinned.loggedAt, shape.explain.label)
+}
+
+const BACK = 'Back'
+
+// Back: the explainer folds away and the note is as it was at first (read more, known, Dismiss). Still counts as used.
+async function collapse(st: State, $: EngineInterface, pinned: Pinned) {
+  if (!st.band.includes(pinned) || !pinned.isExpanded) return
+  pinned.isExpanded = false
+  $.ui.invalidate('ui.render')
+  if (!pinned.isSample) await mark($, pinned.loggedAt, BACK)
 }
 
 // Know this already: never flag the topic again, in any session.
@@ -465,14 +477,14 @@ async function understand(st: State, shape: Shape, $: EngineInterface, pinned: P
   if (shape.knownLabel !== null) await mark($, pinned.loggedAt, shape.knownLabel)
 }
 
-// Dismiss: nothing else clears a note, so this is the ignore the backoff counts — unless the explainer was open, which already
-// counted as using it (Close only puts the note away), or the note is a sample, which was never advice to begin with.
+// Dismiss: nothing else clears a note, so this is the ignore the backoff counts — unless the explainer was opened, which already
+// counted as using it (Close, or Dismiss after Back, only puts the note away), or the note is a sample, which was never advice to begin with.
 // The ignore is counted before the log is written, so a failed log write can't skip it. Keep them coming on the question
 // stops the counting for the rest of the session.
 async function dismiss(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
   if (pinned.isAsk === true) return answer(st, shape, $, pinned, 'fewer')
   if (!drop(st, $, pinned)) return
-  const n = pinned.isExpanded || pinned.isSample || st.isKeepingOn ? 0 : await inQueue(backoffQueue, async () => {
+  const n = pinned.hasRead === true || pinned.isSample || st.isKeepingOn ? 0 : await inQueue(backoffQueue, async () => {
     const count = num(await $.store.get('ignoredInARow')) + 1
     await $.store.set('ignoredInARow', count)
     await $.store.set('skipsLeft', skipsAfter(shape, count))
@@ -665,7 +677,7 @@ export function hooks(on: On, shape: Shape) {
     const { Box, Button, Markdown, Text } = $.ui.resolve(e)
     // Laid out like the built-in's desktop note: the tag as a coloured lead beside the wrapping text, then plain link-style
     // buttons (hotkeys 1, 2, … and 0 for Dismiss once the band has focus), indented to the text. Two steps when the note has an
-    // explainer: first read more / known / Dismiss, then the explainer with the action and Close; one job per button.
+    // explainer: first read more / known / Dismiss, then the explainer with the action, Back and Close; one job per button.
     // The question after dismissed notes: the mod's name as the lead, its two answers, and Fewer notes in Dismiss's place.
     const ink = isAsk ? 'subtle' : (shape.tags.find(t => t.label === note.tag) ?? shape.tags[0])?.color ?? 'warning'
     const explainer = !isAsk && shape.explain !== null && note.explain !== undefined ? note.explain : undefined
@@ -683,6 +695,7 @@ export function hooks(on: On, shape: Shape) {
     if (!isAsk && (isExpanded || explainer === undefined)) {
       buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, pinned) })
     }
+    if (!isAsk && isExpanded) buttons.push({ key: 'back', label: BACK, onPress: () => collapse(st, $, pinned) })
     // One more waits behind this one: switch to it instead of losing it.
     if (st.band.length > 1) buttons.push({ key: 'next', label: 'Next note', onPress: () => flip(st, $) })
     return (
