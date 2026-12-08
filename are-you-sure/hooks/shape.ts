@@ -61,4 +61,12 @@ export const shape: Shape = {
 
   // Judging whether a claim is backed is where thinking pays: at the session's effort for good (the owner's call, 2026-12-08).
   effort: 'session',
+
+  // A desktop session another one started is found by the app's own record whatever its origin (the app sends its brief as
+  // `sdk`); these add sessions a peer started outside the app. Automated runs (sdk, scheduled-trigger, task-notification) never.
+  spawnedOrigins: ['peer', 'peer-send-message', 'projects-relay'],
+  // Only claims that something reached the outside world and was checked there; not plain "done" or "fixed".
+  workerGate: /\b(deployed|verified|published|sent)\b/i,
+  relay: true,
+  notifyAfterMs: 60_000,
 }

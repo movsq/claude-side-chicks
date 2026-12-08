@@ -57,4 +57,16 @@ export const shape: Shape = {
   // the session's effort cost 6–25% more per check, took 8–22 s instead of 6–12 s, and found one sound note low missed.
   // The template stays at 'low' so engine.test.tsx covers that path in tests/run; the mods run at 'session'.
   effort: 'low',
+
+  // Sessions nobody typed in are checked when the desktop app records another session as their parent, or when their first
+  // prompt came from one of these origin kinds, e.g. ['peer', 'projects-relay'] for sessions a peer started. Never 'sdk',
+  // 'scheduled-trigger' or 'task-notification': those are automated runs. `/template` lists the kinds this machine has seen.
+  spawnedOrigins: [],
+  // Check a subagent's final report when it matches, e.g. /\b(done|verified|deployed)\b/i. null = never.
+  workerGate: null,
+  // Also show notes from other sessions in the band of the session the person last typed in (or the one that started them).
+  relay: false,
+  // Native notification for a note found outside the session the person last typed in, after this many ms (dropped if they
+  // come back to it first). null = never.
+  notifyAfterMs: null,
 }

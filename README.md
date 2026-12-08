@@ -25,7 +25,7 @@ notes; this mod brings the same idea to the desktop app.
   serves it from the prompt cache, and adds a short question (see below for effort). It answers `NONE` or one note in at most 50–60 words.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
-  don't count.
+  don't count. are-you-sure also checks a session another one of yours started (see [Across sessions](#across-sessions)).
 - you-should-know waits at least 10 minutes between mid-turn checks, and any number fit in one turn, so a 40-minute turn
   gets a few, plus one at its end to see the final reply. After 10 minutes, a turn end checks whatever short turns left
   unchecked. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a
@@ -79,6 +79,23 @@ whole conversation to the cache again, so there a check runs at the session's ow
 On Bedrock, Vertex, Foundry or a gateway, effort is never per message either. If a low-effort check writes more to the
 cache than it reads, the mod stops asking for low effort for the rest of the session, so usually only one check pays for the
 rewrite (early in a short conversation the check may not notice, but such a rewrite is small). A session set to a numeric effort level gets no low-effort checks. Run `/<mod>` to see what your checks cost.
+
+## Across sessions
+
+Four `shape.ts` fields, ported from a fork of this repo. Only are-you-sure turns them on; they're off in you-should-know and
+the template.
+
+- **Started sessions** (`spawnedOrigins`): a session the desktop app records as started by another one is checked although
+  nobody typed in it, and so is one whose first prompt came from a peer (`peer`, `peer-send-message`, `projects-relay`).
+  Automated runs (SDK, scheduled tasks, background tasks, and anything a scheduled task's run started) stay unchecked.
+- **Relay** (`relay`): a note found in a session you aren't typing in also shows in the band of the one you are, marked
+  with its project, or in the session that started it. Its button tells Claude which session the note came from.
+- **Notification** (`notifyAfterMs`): such a note also raises a desktop notification after a minute, dropped if you go
+  back to that session first.
+- **Subagent reports** (`workerGate`): a subagent's final report that says *deployed*, *verified*, *published* or *sent*
+  is checked against the subagent's own last steps, at most twice per turn, since each check reads the whole conversation.
+
+`/<mod>` lists the prompt origins it has seen and whether this session is checked.
 
 ## Install
 

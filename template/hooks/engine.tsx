@@ -27,13 +27,22 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // note typed past twice, and here a note outlives prompts on purpose, to be taken care of later. At askAt (freeIgnores)
 // dismissed in a row the band asks instead of guessing: Mute this session, Keep them coming (no backoff this session) or
 // Fewer notes (also 0: skip 1, 2, 4 … shape.skipCap checks). The action, the explainer and the understood button reset it.
-// Only once someone typed in this session (no checks in unattended runs). Each check's tokens go to $.store "checks".
+// Only once someone typed in this session, or another session started it (the desktop app's parent record, or a first prompt
+// from shape.spawnedOrigins); never in scheduled, background or SDK runs. Each check's tokens go to $.store "checks".
 // Sessions drawn on one of shape.skipSurfaces are left alone.
 // /<name> off mutes this session only; nothing is saved. Topics already shown are kept in $.store and listed to the fork, so a
 // note doesn't come back next turn or next session.
+//
+// Where the person isn't looking (all off unless the shape turns them on): $.store is shared by every session of the mod, and
+// "active" names the session the person last typed in. A note found anywhere else also goes to the store's "inbox", addressed
+// to the session that started this one, else to the active one, which shows it marked with where it came from (shape.relay).
+// It can also raise a native notification, dropped if the person comes back to that session first (shape.notifyAfterMs). A
+// subagent's final report that claims something done is checked against the subagent's own last steps (shape.workerGate).
+// Ported from a fork of this repo (relay, notifications, started sessions, subagent reports), onto this engine's rhythm.
 
 // `explain`: the fork's own longer explainer (markdown), only when the shape asks for one (Shape.explain).
-export type Note = { tag: string; topic: string; note: string; explain?: string }
+// `from`: the session a relayed note was found in.
+export type Note = { tag: string; topic: string; note: string; explain?: string; from?: { sessionId: string; place: string } }
 
 export type Tag = {
   label: string
@@ -82,6 +91,17 @@ export type Shape = {
   // 'session': the fork thinks at the main thread's effort. 'low': at low effort where that keeps the cache
   // (lowEffortKeepsCache, no numeric session effort, no miss yet this session), else at the session's.
   effort: 'low' | 'session'
+  // Prompt origin kinds that mean another session started or drives this one (a peer's message): such a session is checked
+  // although nobody typed in it, where a person can see it, and so is one the desktop app records as started by another.
+  // [] = only sessions someone typed in. Never 'sdk', 'scheduled-trigger' or 'task-notification': those are automated runs.
+  spawnedOrigins: string[]
+  // A subagent's final report matching this is checked against the subagent's own last steps. null = never.
+  workerGate: RegExp | null
+  // Show a note found in another session in the band of the session the person last typed in (or the one that started it).
+  relay: boolean
+  // A note found outside the session the person last typed in raises a native notification after this many ms, dropped if
+  // the person comes back to it first. null = never.
+  notifyAfterMs: number | null
 }
 
 const KNOWN_MAX = 40
@@ -92,10 +112,29 @@ const CHECKS_KEPT = 50
 // Every note a fork writes is logged, shown or not, with the buttons pressed on it: /<name> notes reads them back.
 const NOTES_KEPT = 100
 const NOTES_SHOWN = 10
+// Prompt origins remembered for /<name> (which kinds this machine sends), relayed notes kept in the inbox, and how long one waits.
+const ORIGINS_KEPT = 40
+const INBOX_MAX = 20
+const RELAY_TTL_MS = 6 * 3_600_000
+const RELAY_POLL_MS = 15_000
+// A subagent's last rows read for a worker check, and the most of them the prompt carries.
+const WORKER_ROWS = 12
+const WORKER_STEPS_MAX = 12_000
+// Each worker check forks the whole main conversation (read from the cache): an orchestration's many reports get two at most.
+const WORKER_CHECKS_PER_TURN = 2
+// Surfaces a person looks at: a session nobody typed in and no app session started is checked only where it is drawn on one.
+const PERSON_SURFACES: readonly string[] = ['desktop', 'terminal', 'vscode', 'mobile']
+// The desktop app's record of a session, and how far up a chain of started sessions to look for a scheduled task's run.
+const SESSION_TOOL = 'mcp__ccd_session_mgmt__get_session'
+const ANCESTORS_MAX = 5
+
+// A note on its way to another session. `loggedAt`: the source session's log entry ($.store is shared), so buttons pressed
+// where it is shown mark that entry. `to`: the desktop app id of the session it is for; none = whoever is active.
+type Relay = { from: string; place: string; at: number; note: Note; to?: string; loggedAt?: number }
 
 type Check = {
   at: number
-  trigger: 'step' | 'end'
+  trigger: 'step' | 'end' | 'worker'
   // stale: the band filled up while the fork ran; muted: /<name> off came in while it ran.
   outcome: 'shown' | 'none' | 'duplicate' | 'stale' | 'muted' | 'skipped' | 'failed'
   ms: number
@@ -149,6 +188,20 @@ type State = {
   // A low-effort fork wrote more to the cache than it read: the model doesn't take effort per message here after all (a
   // third-party provider, a gateway, a refusal by the API). No more low-effort forks this session.
   lowEffortMissed: boolean
+  // The session's first prompt came from one of shape.spawnedOrigins; only the first decides.
+  isSpawned: boolean
+  firstOrigin: string | undefined
+  // Relayed notes waiting for room in the band, oldest first.
+  queue: Pinned[]
+  // Who this session is, looked up once: its id, the desktop app's id for it and for the session that started it (none when
+  // detached, outside the app, or under a scheduled task's run), and its project folder's name, shown beside a relayed note.
+  identity: Promise<string> | undefined
+  sessionId: string
+  localId: string | undefined
+  parentLocalId: string | undefined
+  place: string
+  // Subagent reports checked since the main loop's last turn ended.
+  workerChecks: number
 }
 
 const fresh = (): State => ({
@@ -168,6 +221,15 @@ const fresh = (): State => ({
   model: undefined,
   hasNumericEffort: false,
   lowEffortMissed: false,
+  isSpawned: false,
+  firstOrigin: undefined,
+  queue: [],
+  identity: undefined,
+  sessionId: '',
+  localId: undefined,
+  parentLocalId: undefined,
+  place: '',
+  workerChecks: 0,
 })
 
 // Models with per_turn_effort in Claude Code 2.1.336's model table: there a fork's effort is stated after its prompt, so a level
@@ -213,8 +275,11 @@ const language = (shape: Shape, theirs: string) => {
       + ` tool output. ${links}`
 }
 
+// A subagent's final report and its last steps (workerSteps): what a worker check judges.
+export type Worker = { report: string; steps: string }
+
 export const instructions = (
-  shape: Shape, known: string[], reply = '', understood: string[] = [], theirs = '',
+  shape: Shape, known: string[], reply = '', understood: string[] = [], theirs = '', worker?: Worker,
 ) =>
   [
     'Stop being the assistant for this one reply: you are now a side reviewer reading the conversation above. Use no tools.',
@@ -222,6 +287,13 @@ export const instructions = (
       ? ''
       : "The main agent's last reply, written after the request you are reading, so it is not in the conversation above:\n"
         + `<last_reply>\n${reply.trim().slice(0, REPLY_MAX)}\n</last_reply>`,
+    worker === undefined
+      ? ''
+      : 'A subagent the main agent dispatched has just finished. The main agent reads its report next and is likely to pass its'
+        + " claims on as fact. Judge the claims in the report against the subagent's own last steps (its commands and their"
+        + ' output), not only the conversation above. Here "the agent" means this subagent:\n'
+        + `<subagent_report>\n${worker.report.trim().slice(0, REPLY_MAX)}\n</subagent_report>\n`
+        + `<subagent_steps>\n${worker.steps.trim().slice(-WORKER_STEPS_MAX)}\n</subagent_steps>`,
     ...shape.look,
     "Most turns have nothing worth flagging; then reply with exactly NONE.",
     'Otherwise reply with exactly one line of JSON and nothing else:',
@@ -317,23 +389,199 @@ async function readLog($: EngineInterface): Promise<Logged[]> {
   )
 }
 
-async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string, lastReply = '') {
-  if (!st.hasTyped || st.isMuted || st.isChecking || st.band.length >= BAND_MAX) return
-  if (shape.minGapMinutes === null && st.checkedTurn === turnId) return
+// Started sessions are checked only by a shape that names spawnedOrigins; the desktop app's record is read only by a shape that
+// needs it (that, or relay's addressing), so a shape with all four across-session fields off asks the app nothing.
+const watchesStarted = (shape: Shape) => shape.spawnedOrigins.length > 0
+
+// Who this session is, looked up once (concurrent callers share the lookup).
+async function me(st: State, shape: Shape, $: EngineInterface): Promise<string> {
+  st.identity ??= identify(st, shape, $)
+  return st.identity
+}
+
+async function identify(st: State, shape: Shape, $: EngineInterface): Promise<string> {
+  st.sessionId = await $.session.id().catch(() => '')
+  const root = await $.session.root().catch(() => '')
+  st.place = root.split('/').filter(part => part !== '').slice(-1)[0] ?? ''
+  if (watchesStarted(shape) || shape.relay) await lookUp(st, $)
+  return st.sessionId
+}
+
+// The desktop app's own record of this session: its id there and, for a session another one started, that session's.
+// A session outside the app (a terminal, an SDK run) has no such tool and keeps both undefined. A chain of started sessions
+// that goes back to a scheduled task's run is automated: no parent is kept, so nobody typed and nothing is checked.
+async function lookUp(st: State, $: EngineInterface) {
+  try {
+    const self = await sessionRecord($, 'self')
+    if (self === undefined) return
+    st.localId = recordField(self, 'sessionId')
+    let parent = parentOf(self)
+    let up = parent
+    for (let depth = 0; up !== undefined && depth < ANCESTORS_MAX; depth++) {
+      const record = await sessionRecord($, up)
+      if (record === undefined) break
+      if (isScheduled(record)) parent = undefined
+      up = parentOf(record)
+    }
+    if (isScheduled(self)) parent = undefined
+    st.parentLocalId = parent
+  } catch {
+    // no desktop app here
+  }
+}
+
+async function sessionRecord($: EngineInterface, sessionId: string): Promise<string | undefined> {
+  const r = await $.tool.call({ tool: SESSION_TOOL, session_id: sessionId } as never)
+  return r.deny !== undefined ? undefined : JSON.stringify(r.result ?? '')
+}
+
+// The record comes back as JSON, possibly inside a JSON string (escaped quotes): read the fields with that in mind.
+const recordField = (raw: string, name: string) =>
+  new RegExp(`${name}\\\\?"\\s*:\\s*\\\\?"(local_[0-9A-Za-z_-]+)`).exec(raw)?.[1]
+
+const parentOf = (raw: string) => (/detached\\?"\s*:\s*true/.test(raw) ? undefined : recordField(raw, 'parentSessionId'))
+
+const isScheduled = (raw: string) => /scheduledTaskId\\?"\s*:\s*\\?"[^"\\]/.test(raw)
+
+// Someone typed here, or another session started this one (shape willing): never a scheduled, background or SDK run.
+const isWatched = (st: State, shape: Shape) =>
+  st.hasTyped || (watchesStarted(shape) && (st.isSpawned || st.parentLocalId !== undefined))
+
+type Active = { sessionId?: unknown; localId?: unknown }
+
+async function activeSession($: EngineInterface): Promise<Active | undefined> {
+  const raw = await $.store.get('active').catch(() => undefined)
+  return typeof raw === 'object' && raw !== null ? (raw as Active) : undefined
+}
+
+const relays = (raw: unknown): Relay[] =>
+  Array.isArray(raw)
+    ? raw.filter((r): r is Relay => typeof r === 'object' && r !== null && typeof r.from === 'string' && typeof r.note === 'object')
+    : []
+
+// Read, change and write `key`. Two sessions writing the same key in the same instant can lose one write: fine for these.
+async function edit($: EngineInterface, key: string, change: (value: unknown) => unknown) {
+  await $.store.set(key, change(await $.store.get(key)))
+}
+
+// Each prompt's origin kind, for /<name>: which kinds this machine sends (what spawnedOrigins can name).
+async function remember(st: State, shape: Shape, $: EngineInterface, kind: string) {
+  const session = await me(st, shape, $)
+  const entry = { at: Date.now(), kind, session, parent: st.parentLocalId ?? null }
+  await edit($, 'origins', raw => [...(Array.isArray(raw) ? raw : []), entry].slice(-ORIGINS_KEPT))
+}
+
+async function markActive(st: State, shape: Shape, $: EngineInterface) {
+  const sessionId = await me(st, shape, $)
+  await $.store.set('active', { sessionId, localId: st.localId ?? null, at: Date.now() })
+  await pull(st, shape, $)
+}
+
+// A note shown while the person last typed elsewhere: a notification, and the note to the session that started this one (else
+// to the one they typed in).
+async function spread(st: State, shape: Shape, $: EngineInterface, note: Note, loggedAt: number) {
+  if (!shape.relay && shape.notifyAfterMs === null) return
+  const id = await me(st, shape, $)
+  const active = await activeSession($)
+  if (active?.sessionId === id) return
+  if (shape.notifyAfterMs !== null) {
+    void $.ui.notify(note.note, {
+      title: st.place === '' ? note.tag : `${note.tag} · ${st.place}`,
+      key: note.topic,
+      delayMs: shape.notifyAfterMs,
+      untilBack: true,
+    }).catch(() => undefined)
+  }
+  if (!shape.relay || (st.parentLocalId === undefined && active === undefined)) return
+  const relay: Relay = {
+    from: id, place: st.place, at: Date.now(), note, loggedAt, ...(st.parentLocalId === undefined ? {} : { to: st.parentLocalId }),
+  }
+  await edit($, 'inbox', raw => [...relays(raw), relay].slice(-INBOX_MAX))
+}
+
+// Takes the relayed notes meant for this session: those addressed to it, and the unaddressed ones when the person last typed here.
+async function pull(st: State, shape: Shape, $: EngineInterface) {
+  if (!shape.relay || st.isMuted) return
+  const id = await me(st, shape, $)
+  const isActive = (await activeSession($))?.sessionId === id
+  const now = Date.now()
+  const isMine = (r: Relay) => r.from !== id && (r.to === undefined ? isActive : r.to === st.localId)
+  const all = relays(await $.store.get('inbox'))
+  const fresh = all.filter(r => now - r.at < RELAY_TTL_MS)
+  const taken = fresh.filter(isMine)
+  // This session's own unaddressed notes waited for the person; they are back here, where those notes already show.
+  const kept = fresh.filter(r => !isMine(r) && !(isActive && r.from === id && r.to === undefined))
+  if (kept.length !== all.length) await $.store.set('inbox', kept)
+  if (taken.length === 0) return
+  st.queue.push(...taken.map(r => ({
+    note: { ...r.note, from: { sessionId: r.from, place: r.place } }, isExpanded: false, isSample: false, loggedAt: r.loggedAt,
+  })))
+  fill(st, $)
+}
+
+// Relayed notes move into the band as it has room, oldest first.
+function fill(st: State, $: EngineInterface) {
+  if (st.isMuted || st.queue.length === 0 || st.band.length >= BAND_MAX) return
+  while (st.band.length < BAND_MAX && st.queue.length > 0) st.band.push(st.queue.shift() as Pinned)
+  $.ui.invalidate('ui.render')
+}
+
+const brief = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text)
+
+// A subagent's last rows as plain lines: what it said, each tool it called with the input, and what came back.
+async function workerSteps($: EngineInterface, agentId: string): Promise<string> {
+  const rows = await $.session.messages({ agentId, last: WORKER_ROWS })
+  if ('deny' in rows) return ''
+  const lines: string[] = []
+  for (const row of rows) {
+    if (row.role !== 'assistant') continue
+    if (row.text.trim() !== '') lines.push(`said: ${brief(row.text.trim(), 600)}`)
+    for (const use of row.toolUses) {
+      const out = brief((use.text ?? '').trim(), 600)
+      lines.push(`ran ${use.tool} ${brief(JSON.stringify(use.input), 300)}\n  ${use.isError === true ? 'ERROR: ' : '=> '}${out}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+// A subagent's report that claims something done: checked on its own, outside the main loop's rhythm (no gap, no count), at
+// most WORKER_CHECKS_PER_TURN per main turn.
+async function checkWorker(st: State, shape: Shape, $: EngineInterface, agentId: string, report: string) {
+  await me(st, shape, $)
+  if (!isWatched(st, shape) || st.isMuted || st.isChecking || st.band.length >= BAND_MAX) return
+  if (st.workerChecks >= WORKER_CHECKS_PER_TURN) return
+  st.workerChecks += 1
+  const steps = await workerSteps($, agentId)
+  await check(st, shape, $, 'worker', `agent:${agentId}`, '', { report, steps })
+}
+
+async function check(
+  st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string, lastReply = '', worker?: Worker,
+) {
+  if (st.isMuted || st.isChecking || st.band.length >= BAND_MAX) return
+  if (trigger !== 'worker' && shape.minGapMinutes === null && st.checkedTurn === turnId) return
   // Claimed before the first await, so a second trigger in the meantime returns above.
   st.isChecking = true
   try {
+    // Whether anyone is watching needs the desktop app's record (a started session): looked up once.
+    await me(st, shape, $)
+    if (!isWatched(st, shape)) return
     // Too soon after the last check: the requests stay counted, and the next request or turn end asks again. Turn ends don't
-    // wait for the gap here (endDue weighs it).
-    const now = await clockNow($)
-    const gap = shape.minGapMinutes === null || trigger === 'end' ? 0 : shape.minGapMinutes * 60_000
-    if (st.lastCheckAt !== undefined && now - st.lastCheckAt < gap) return
-    st.lastCheckAt = now
-    st.checkedTurn = turnId
-    st.unchecked = 0
+    // wait for the gap here (endDue weighs it). A worker check stands apart: it neither waits for the gap nor resets it.
+    if (trigger !== 'worker') {
+      const now = await clockNow($)
+      const gap = shape.minGapMinutes === null || trigger === 'end' ? 0 : shape.minGapMinutes * 60_000
+      if (st.lastCheckAt !== undefined && now - st.lastCheckAt < gap) return
+      st.lastCheckAt = now
+      st.checkedTurn = turnId
+      st.unchecked = 0
+    }
     const startedAt = Date.now()
     const surfaces = await $.session.surfaces()
     if (surfaces.some(s => shape.skipSurfaces.includes(s))) return
+    // Nobody typed here and no session of the desktop app started it: check it only where a person can see it, never headless.
+    // A started one stays undrawn until someone opens it, which is the case the parent record is for.
+    if (!st.hasTyped && st.parentLocalId === undefined && !surfaces.some(s => PERSON_SURFACES.includes(s))) return
     const isSkipped = await inQueue(backoffQueue, async () => {
       const skips = num(await $.store.get('skipsLeft'))
       if (skips > 0) await $.store.set('skipsLeft', skips - 1)
@@ -348,7 +596,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const isLow = shape.effort === 'low' && !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined
       && lowEffortKeepsCache(st.model)
     const effort = isLow ? 'low' : 'session'
-    const prompt = instructions(shape, known, lastReply, understood, st.theirs)
+    const prompt = instructions(shape, known, lastReply, understood, st.theirs, worker)
     const reply = await $.model.fork(isLow ? { prompt, effort: 'low' } : { prompt })
     const ms = Date.now() - startedAt
     if (!reply.isAnswered) {
@@ -382,7 +630,10 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const noted = found === null ? undefined : logNote($, { at: startedAt, outcome, note: found, effort }).catch(() => undefined)
     await log($, { at: startedAt, trigger, outcome, ms, effort, ...tokens })
     await noted
-    if (outcome === 'shown' && found !== null) await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
+    if (outcome === 'shown' && found !== null) {
+      await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
+      await spread(st, shape, $, found, startedAt)
+    }
   } finally {
     st.isChecking = false
     const end = st.pendingEnd
@@ -414,7 +665,7 @@ async function closeTurn(st: State, shape: Shape, $: EngineInterface, end: TurnE
   else await check(st, shape, $, 'end', end.turnId, end.answer)
 }
 
-// Empty the band: /<name> off.
+// Empty the band: /<name> off. Relayed notes still waiting stay queued for /<name> on.
 function clear(st: State, $: EngineInterface) {
   st.band = []
   st.at = 0
@@ -430,6 +681,7 @@ function drop(st: State, $: EngineInterface, pinned: Pinned) {
   if (i < st.at) st.at -= 1
   st.at = Math.max(0, Math.min(st.at, st.band.length - 1))
   $.ui.invalidate('ui.render')
+  fill(st, $)
   return true
 }
 
@@ -531,7 +783,12 @@ async function answer(st: State, shape: Shape, $: EngineInterface, pinned: Pinne
 // The action: the prompt box first, so the press shows at once, then the bookkeeping.
 async function act(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
   if (!drop(st, $, pinned)) return
-  const ask = shape.action.prompt(pinned.note)
+  const { note } = pinned
+  // A relayed note: say where it came from, or Claude would look for it in this session.
+  const ask = note.from === undefined
+    ? shape.action.prompt(note)
+    : `From another Claude session (project ${note.from.place || '?'}, session ${note.from.sessionId}), not this one:\n`
+      + shape.action.prompt(note)
   const box = await $.prompt.read().catch(() => undefined)
   const draft = box?.text.trim() ?? ''
   await $.prompt.fill({ text: draft === '' ? ask : `${box?.text ?? ''}\n\n${ask}` }).catch(() => undefined)
@@ -573,11 +830,24 @@ async function status(st: State, shape: Shape, $: EngineInterface) {
   // Checks logged before the effort was recorded carry none and aren't counted here.
   const low = forks.filter(c => c.effort === 'low').length
   const session = forks.filter(c => c.effort === 'session').length
+  const workers = checks.filter(c => c.trigger === 'worker').length
+  const seen = await $.store.get('origins').catch(() => undefined)
+  const kinds = new Map<string, number>()
+  for (const o of Array.isArray(seen) ? seen : []) {
+    const kind = typeof o === 'object' && o !== null ? String((o as Record<string, unknown>).kind) : '?'
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1)
+  }
+  const watched = st.hasTyped ? '' : isWatched(st, shape)
+    ? `This session was started by another (${st.parentLocalId ?? 'by its first prompt'}).`
+    : 'Nobody typed in this session: not checked.'
   return [
     `${state}. Last ${checks.length} checks: ${checks.filter(c => c.outcome === 'shown').length} shown,`,
-    `${checks.filter(c => c.outcome === 'skipped').length} skipped by the backoff. Tokens over ${forks.length} forks:`,
+    `${checks.filter(c => c.outcome === 'skipped').length} skipped by the backoff`
+      + `${workers === 0 ? '' : `, ${workers} on subagent reports`}. Tokens over ${forks.length} forks:`,
     `${k(sum('cacheRead'))} cache read, ${k(sum('cacheWrite'))} cache write, ${sum('input')} uncached in, ${sum('output')} out.`,
     low + session === 0 ? '' : `Effort: ${low} low, ${session} at the session's.`,
+    kinds.size === 0 ? '' : `Prompt origins seen: ${[...kinds].map(([kind, n]) => `${kind} ${n}`).join(', ')}.`,
+    watched,
     `${(await readLog($)).length} notes kept. /${shape.name} off | on (this session) | sample | notes`,
   ].filter(part => part !== '').join(' ')
 }
@@ -594,6 +864,7 @@ export function hooks(on: On, shape: Shape) {
       description: `${shape.about}: off/on (this session), sample, notes, or status with no argument`,
       argumentHint: '[on|off|sample|notes]',
     })
+    if (shape.relay) $.clock.every(RELAY_POLL_MS, () => void pull(st, shape, $).catch(() => undefined))
     return next(e)
   })
 
@@ -602,6 +873,7 @@ export function hooks(on: On, shape: Shape) {
     if (arg === 'off' || arg === 'on') {
       st.isMuted = arg === 'off'
       if (st.isMuted) clear(st, $)
+      else fill(st, $)
       return {
         text: st.isMuted
           ? `Muted in this session. To turn ${shape.name} off for good, disable the plugin.`
@@ -630,11 +902,19 @@ export function hooks(on: On, shape: Shape) {
   // A typed prompt opens the session to checks, and the first with words of the person's own is the fork's language sample. It never
   // touches the band: an answer clicked on the agent's question submits a prompt like any other, and the note the person was
   // reading has to survive it.
-  on('prompt.submit', async (_$, e, next) => {
+  on('prompt.submit', async ($, e, next) => {
     try {
+      void remember(st, shape, $, e.origin.kind).catch(() => undefined)
+      // Only the first prompt decides: an automated session (SDK run, schedule, background task) stays unchecked even when
+      // another session later messages it.
+      if (st.firstOrigin === undefined) {
+        st.firstOrigin = e.origin.kind
+        st.isSpawned = shape.spawnedOrigins.includes(e.origin.kind)
+      }
       if (e.origin.kind === 'composer' || e.origin.kind === 'bridge') {
         st.hasTyped = true
         if (st.theirs === '' && e.isMeta !== true) st.theirs = ownWords(e.text)
+        void markActive(st, shape, $).catch(() => undefined)
       }
     } catch {
       // never hold up the person's prompt
@@ -660,7 +940,18 @@ export function hooks(on: On, shape: Shape) {
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
-    if (e.agentId === undefined && !e.isAborted && e.reason !== 'refusal' && shape.turnEndMin !== null) {
+    if (e.agentId === undefined) {
+      st.workerChecks = 0
+      void pull(st, shape, $).catch(() => undefined)
+    }
+    // A subagent's report that claims it is done: checked against its own last steps (workerGate). Its turn end is no main one.
+    if (e.agentId !== undefined) {
+      if (!e.isAborted && e.reason !== 'refusal' && shape.workerGate !== null && shape.workerGate.test(e.answer)) {
+        void checkWorker(st, shape, $, e.agentId, e.answer).catch(() => undefined)
+      }
+      return result
+    }
+    if (!e.isAborted && e.reason !== 'refusal' && shape.turnEndMin !== null) {
       const requests = st.turnId === e.turnId ? st.turnRequests : 0
       void closeTurn(st, shape, $, { turnId: e.turnId, answer: e.answer, requests }).catch(() => undefined)
     }
@@ -706,7 +997,7 @@ export function hooks(on: On, shape: Shape) {
               {note.tag}
             </Text>
             {st.band.length > 1 ? <Text color="subtle">{` ${st.at + 1}/${st.band.length}`}</Text> : null}
-            <Text color="subtle"> · </Text>
+            <Text color="subtle">{note.from === undefined ? ' · ' : ` · ${note.from.place || 'another session'} · `}</Text>
           </Box>
           <Text wrap="wrap">{note.note}</Text>
         </Box>
