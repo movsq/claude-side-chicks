@@ -100,6 +100,9 @@ const hasNote = async ($: Engine) => {
 }
 
 const outcomes = (rig: Rig) => (rig.store.get('checks') as { outcome: string }[]).map(c => c.outcome)
+// The effort each logged check ran at, skipped ones left out.
+const efforts = (rig: Rig) =>
+  ((rig.store.get('checks') ?? []) as { outcome: string; effort?: string }[]).filter(c => c.outcome !== 'skipped').map(c => c.effort)
 
 test('shape: name, tags and limits make sense', async () => {
   expect(shape.name).toMatch(/^[a-z0-9-]{1,64}$/)
@@ -444,8 +447,11 @@ test('every note a fork writes is logged, shown or not, and /<name> notes reads 
   await turn($, rig, 't1', N)
   // The same topic again: the band never shows it, the log keeps it all the same.
   await turn($, rig, 't2', N)
-  const kept = rig.store.get('notes') as { outcome: string; note: { topic: string; note: string } }[]
+  const kept = rig.store.get('notes') as { outcome: string; effort?: string; note: { topic: string; note: string } }[]
   expect(kept.map(e => e.outcome)).toEqual(['shown', 'duplicate'])
+  // Each note says which effort wrote it, the same as its check's entry.
+  expect(kept.map(e => e.effort)).toEqual(efforts(rig))
+  expect(kept.map(e => e.effort)).toEqual(Array(2).fill(shape.effort === 'low' ? 'low' : 'session'))
   expect(kept.every(e => e.note.topic === 'Effort lowered' && e.note.note === 'We set effort to medium.')).toBe(true)
 
   const text = (await $.command.run(cmd('notes'))).text ?? ''
@@ -457,6 +463,7 @@ test('every note a fork writes is logged, shown or not, and /<name> notes reads 
   expect(text).toContain('· Effort lowered')
   expect(text).toContain('We set effort to medium.')
   expect(text).toContain('never shown (duplicate)')
+  expect(text).toContain(shape.effort === 'low' ? '· low effort' : "· session's effort")
   expect((await $.command.run(cmd(''))).text).toContain('2 notes kept')
 })
 
@@ -660,10 +667,6 @@ test('low effort only on models that take effort per message', () => {
     expect(lowEffortKeepsCache(m)).toBe(false)
   }
 })
-
-// The effort each logged check ran at, skipped ones left out.
-const efforts = (rig: Rig) =>
-  ((rig.store.get('checks') ?? []) as { outcome: string; effort?: string }[]).filter(c => c.outcome !== 'skipped').map(c => c.effort)
 
 // A shape at 'low' asks for it on a per-message model only; at 'session' the fork never names an effort. Neither is told to hurry.
 test('the fork runs at the effort the shape picks, never told to hurry, and the log says which', async ($, on) => {

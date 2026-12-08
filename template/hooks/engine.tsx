@@ -113,7 +113,8 @@ type Check = {
 type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: number; isAsk?: boolean }
 
 // A note a fork wrote: when, whether it reached the band ('shown', or why not), and the buttons pressed on it, in order.
-type Logged = { at: number; outcome: Check['outcome']; note: Note; did?: string[] }
+// `effort`: the effort of the check that wrote it, as in `checks` (which keeps fewer entries); none on notes logged before.
+type Logged = { at: number; outcome: Check['outcome']; note: Note; effort?: Check['effort']; did?: string[] }
 
 // A main-loop turn that ended: its reply (<last_reply>) and how many requests it ran.
 type TurnEnd = { turnId: string; answer: string; requests: number }
@@ -377,7 +378,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       $.ui.invalidate('ui.render')
     }
     // Queued now, before any await, so a button pressed on the new note marks an entry that already exists.
-    const noted = found === null ? undefined : logNote($, { at: startedAt, outcome, note: found }).catch(() => undefined)
+    const noted = found === null ? undefined : logNote($, { at: startedAt, outcome, note: found, effort }).catch(() => undefined)
     await log($, { at: startedAt, trigger, outcome, ms, effort, ...tokens })
     await noted
     if (outcome === 'shown' && found !== null) await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
@@ -541,7 +542,8 @@ async function listNotes(shape: Shape, $: EngineInterface) {
     const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
     const more = e.note.explain === undefined ? '' : ' · came with details'
     const did = e.did === undefined || e.did.length === 0 ? '' : ` · pressed ${e.did.join(' → ')}`
-    return `- ${when(e.at)} · ${e.note.topic}${why}${more}${did}\n  ${e.note.note}`
+    const effort = e.effort === undefined ? '' : e.effort === 'low' ? ' · low effort' : " · session's effort"
+    return `- ${when(e.at)} · ${e.note.topic}${why}${effort}${more}${did}\n  ${e.note.note}`
   })
   return [
     `${Math.min(NOTES_SHOWN, kept.length)} of ${kept.length} notes kept, newest first (/${shape.name} keeps ${NOTES_KEPT}):`,

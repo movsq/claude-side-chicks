@@ -69,7 +69,8 @@ surfaces, prompt box) through `claude-code/testing`.
   of its cost; the rest is the cache read) and cost judgment. Removed 2026-12-08.
 - Both mods run at `'session'`: are-you-sure for good, you-should-know on trial since 2026-12-08 (it checks far more
   often; compare cost and notes before keeping it). The template stays at `'low'` so `tests/run` covers that path. Each
-  check logs its `effort` in `$.store` `checks`, and `/<mod>` shows the split.
+  check logs its `effort` in `$.store` `checks`, and so does each note it writes in `notes` (`checks` keeps fewer
+  entries, so a note couldn't be matched to its check for long); `/<mod>` shows the split, `/<mod> notes` each note's.
 - A fork resends the main thread's *last request*, so it never holds that request's reply. At turn end the engine passes
   `turn.complete`'s `e.answer` in the prompt (`<last_reply>`), or every turn-end check would judge the turn without its
   final message. Mid-turn checks start at a request, before it is sent, so they lag one step behind (left as is).
