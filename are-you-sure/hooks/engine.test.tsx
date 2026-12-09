@@ -1115,12 +1115,15 @@ async function leftBehind($: Engine, rig: Rig) {
 }
 
 if (shape.relay) {
-  test('a note found while the person types elsewhere goes to the inbox, and stays here too', async ($, on) => {
+  test('a note found while the person types elsewhere goes to the inbox with the session title, and stays here too', async ($, on) => {
     const rig = engine(on, NOTE)
+    rig.calls.session.transcript = titleRow('customTitle', 'Strata updates review')
     await leftBehind($, rig)
     expect(await hasNote($)).toBe(true)
     expect(rig.store.get('inbox')).toEqual([
-      expect.objectContaining({ from: ME, place: 'web-x', note: expect.objectContaining({ note: 'We set effort to medium.' }) }),
+      expect.objectContaining({
+        from: ME, place: 'web-x', title: 'Strata updates review', note: expect.objectContaining({ note: 'We set effort to medium.' }),
+      }),
     ])
   })
 
@@ -1128,7 +1131,7 @@ if (shape.relay) {
     const rig = engine(on, 'NONE')
     const relayed = { tag: TAG, topic: 'Deploy unchecked', note: 'Relayed claim.' }
     rig.store.set('inbox', [
-      { from: OTHER, place: 'api-server', at: Date.now(), note: relayed },
+      { from: OTHER, place: 'api-server', title: 'Fix the deploy', at: Date.now(), note: relayed },
       { from: ME, place: 'web-x', at: Date.now(), note: { tag: TAG, topic: 'own', note: 'My own note.' } },
     ])
     await $.prompt.submit({ text: 'hi', ...typed })
@@ -1137,13 +1140,46 @@ if (shape.relay) {
     const ui = await band($, SURFACE)
     const text = (await ui.find({ type: 'Box' }))?.text ?? ''
     expect(text).toContain('Relayed claim.')
-    expect(text).toContain('api-server')
+    expect(text).toContain('api-server · Fix the deploy')
     expect(text).not.toContain('My own note.')
     if ((await ui.find({ key: 'act' })) === undefined) await ui.press({ key: 'learn' })
     if ((await ui.find({ key: 'act' })) !== undefined) {
       await ui.press({ key: 'act' })
-      expect(rig.calls.filled[0]).toContain(`From another Claude session (project api-server, session ${OTHER})`)
+      expect(rig.calls.filled[0]).toContain(`From another Claude session (project api-server, "Fix the deploy", session ${OTHER})`)
     }
+    await ui.unmount()
+  })
+}
+
+if (shape.relay) {
+  test('a press on either copy of a relayed note clears the other, without counting a second ignore', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    const at = Date.now()
+    const relayed = [1, 2, 3].map(i => ({ from: OTHER, place: 'p', at, loggedAt: i, note: { tag: TAG, topic: `t${i}`, note: `Relayed ${i}.` } }))
+    rig.store.set('notes', relayed.map(r => ({ at: r.loggedAt, outcome: 'shown', note: r.note, session: { id: OTHER } })))
+    rig.store.set('inbox', relayed)
+    await $.prompt.submit({ text: 'hi', ...typed })
+    await rig.clock.advance(0)
+    const ui = await band($, SURFACE)
+    const text = async () => (await ui.find({ type: 'Box' }))?.text ?? ''
+    expect(await text()).toContain('Relayed 1.')
+    expect(await text()).toContain('1/2')
+    // The session it came from: the action on note 1, and later a look at note 3's explainer (no clearing press).
+    const notes = rig.store.get('notes') as { at: number; did?: string[] }[]
+    rig.store.set('notes', notes.map(e => (e.at === 1 ? { ...e, did: [shape.action.label] } : e.at === 3 ? { ...e, did: ['Back'] } : e)))
+    const ignored = rig.store.get('ignoredInARow')
+    // The next poll (every 15 s, each typed prompt, each turn end).
+    await $.prompt.submit({ text: 'later', ...typed })
+    await rig.clock.advance(0)
+    // Note 1 is gone here too, note 3 moves into the slot it left, and nothing counted as an ignore.
+    expect(await text()).not.toContain('Relayed 1.')
+    expect(await text()).toContain('1/2')
+    await ui.press({ key: 'next' })
+    expect(await text()).toContain('Relayed 3.')
+    expect(rig.store.get('ignoredInARow')).toBe(ignored)
+    // A press here goes onto the same entry, which is what the other session reads.
+    await ui.press({ key: 'dismiss' })
+    expect((rig.store.get('notes') as { at: number; did?: string[] }[]).find(e => e.at === 3)?.did).toEqual(['Back', 'Dismiss'])
     await ui.unmount()
   })
 }

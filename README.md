@@ -95,7 +95,9 @@ the template.
   nobody typed in it, and so is one whose first prompt came from a peer (`peer`, `peer-send-message`, `projects-relay`).
   Automated runs (SDK, scheduled tasks, background tasks, and anything a scheduled task's run started) stay unchecked.
 - **Relay** (`relay`): a note found in a session you aren't typing in also shows in the band of the one you are, marked
-  with its project, or in the session that started it. Its button tells Claude which session the note came from.
+  with its project and the session's title (`dotware · Strata updates review`), or in the session that started it. Its
+  button tells Claude which session the note came from. Pressing a button on either copy clears the other within about
+  15 seconds, so you deal with each note once.
 - **Notification** (`notifyAfterMs`): such a note also raises a desktop notification after a minute, dropped if you go
   back to that session first.
 - **Subagent reports** (`workerGate`): a subagent's final report that says *deployed*, *verified*, *published* or *sent*

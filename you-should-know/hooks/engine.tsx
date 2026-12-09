@@ -43,7 +43,13 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 
 // `explain`: the fork's own longer explainer (markdown), only when the shape asks for one (Shape.explain).
 // `from`: the session a relayed note was found in.
-export type Note = { tag: string; topic: string; note: string; explain?: string; from?: { sessionId: string; place: string } }
+export type Note = {
+  tag: string
+  topic: string
+  note: string
+  explain?: string
+  from?: { sessionId: string; place: string; title?: string }
+}
 
 export type Tag = {
   label: string
@@ -134,7 +140,8 @@ const ANCESTORS_MAX = 5
 
 // A note on its way to another session. `loggedAt`: the source session's log entry ($.store is shared), so buttons pressed
 // where it is shown mark that entry. `to`: the desktop app id of the session it is for; none = whoever is active.
-type Relay = { from: string; place: string; at: number; note: Note; to?: string; loggedAt?: number }
+// `title`: the session's own title where titleOf finds one, shown beside the project so the person knows which session it is.
+type Relay = { from: string; place: string; title?: string; at: number; note: Note; to?: string; loggedAt?: number }
 
 type Check = {
   at: number
@@ -573,7 +580,7 @@ async function remember(st: State, shape: Shape, $: EngineInterface, kind: strin
 async function markActive(st: State, shape: Shape, $: EngineInterface) {
   const sessionId = await me(st, shape, $)
   await $.store.set('active', { sessionId, localId: st.localId ?? null, at: Date.now() })
-  await pull(st, shape, $)
+  await poll(st, shape, $)
 }
 
 // A note shown while the person last typed elsewhere: a notification, and the note to the session that started this one (else
@@ -594,6 +601,7 @@ async function spread(st: State, shape: Shape, $: EngineInterface, note: Note, l
   if (!shape.relay || (st.parentLocalId === undefined && active === undefined)) return
   const relay: Relay = {
     from: id, place: st.place, at: Date.now(), note, loggedAt, ...(st.parentLocalId === undefined ? {} : { to: st.parentLocalId }),
+    ...await titleOf($).then(title => (title === undefined ? {} : { title })),
   }
   await edit($, 'inbox', raw => [...relays(raw), relay].slice(-INBOX_MAX))
 }
@@ -613,9 +621,41 @@ async function pull(st: State, shape: Shape, $: EngineInterface) {
   if (kept.length !== all.length) await $.store.set('inbox', kept)
   if (taken.length === 0) return
   st.queue.push(...taken.map(r => ({
-    note: { ...r.note, from: { sessionId: r.from, place: r.place } }, isExpanded: false, isSample: false, loggedAt: r.loggedAt,
+    note: { ...r.note, from: { sessionId: r.from, place: r.place, ...(r.title === undefined ? {} : { title: r.title }) } },
+    isExpanded: false, isSample: false, loggedAt: r.loggedAt,
   })))
   fill(st, $)
+}
+
+// Where a relayed note came from, beside its tag: the project and the session's title ("dotware · Strata updates review").
+const WHENCE_TITLE_MAX = 40
+const whence = (from: NonNullable<Note['from']>) =>
+  [from.place, from.title === undefined ? '' : brief(from.title, WHENCE_TITLE_MAX)].filter(part => part !== '').join(' · ')
+  || 'another session'
+
+// The presses that take a note out of the band. A relayed note sits in two bands (where it was found, and where it was sent), and
+// each writes its presses onto the same log entry: one of these on either clears the other within a poll (dropHandled).
+const clearing = (shape: Shape) => ['Dismiss', 'Close', shape.action.label, ...(shape.knownLabel === null ? [] : [shape.knownLabel])]
+
+// The other copy of a note the person already handled: out of the band (or the queue) without a press of its own, so one
+// note never counts two ignores. Read off the log, which every session shares; the question after dismissing (isAsk) carries
+// the dismissed note's loggedAt and is left alone.
+async function dropHandled(st: State, shape: Shape, $: EngineInterface) {
+  const isCopy = (p: Pinned) => !p.isSample && p.isAsk !== true && p.loggedAt !== undefined
+  if (![...st.band, ...st.queue].some(isCopy)) return
+  const presses = new Set(clearing(shape))
+  const handled = new Set((await readLog($)).filter(e => e.did?.some(d => presses.has(d)) === true).map(e => e.at))
+  const isHandled = (p: Pinned) => isCopy(p) && handled.has(p.loggedAt ?? NaN)
+  st.queue = st.queue.filter(p => !isHandled(p))
+  for (const p of st.band.filter(isHandled)) drop(st, $, p)
+  fill(st, $)
+}
+
+// Every RELAY_POLL_MS, each typed prompt and each turn end: relayed notes in, handled copies out.
+async function poll(st: State, shape: Shape, $: EngineInterface) {
+  if (!shape.relay) return
+  await pull(st, shape, $)
+  await dropHandled(st, shape, $)
 }
 
 // Relayed notes move into the band as it has room, oldest first.
@@ -881,7 +921,8 @@ async function act(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) 
   // A relayed note: say where it came from, or Claude would look for it in this session.
   const ask = note.from === undefined
     ? shape.action.prompt(note)
-    : `From another Claude session (project ${note.from.place || '?'}, session ${note.from.sessionId}), not this one:\n`
+    : `From another Claude session (project ${note.from.place || '?'},`
+      + `${note.from.title === undefined ? '' : ` "${note.from.title}",`} session ${note.from.sessionId}), not this one:\n`
       + shape.action.prompt(note)
   const box = await $.prompt.read().catch(() => undefined)
   const draft = box?.text.trim() ?? ''
@@ -1045,7 +1086,7 @@ export function hooks(on: On, shape: Shape) {
       // Runs while a turn is in flight instead of queueing behind it: every answer reads or sets this mod's own state only.
       immediate: true,
     })
-    if (shape.relay) $.clock.every(RELAY_POLL_MS, () => void pull(st, shape, $).catch(() => undefined))
+    if (shape.relay) $.clock.every(RELAY_POLL_MS, () => void poll(st, shape, $).catch(() => undefined))
     return next(e)
   })
 
@@ -1129,7 +1170,7 @@ export function hooks(on: On, shape: Shape) {
     const result = await next(e)
     if (e.agentId === undefined) {
       st.workerChecks = 0
-      void pull(st, shape, $).catch(() => undefined)
+      void poll(st, shape, $).catch(() => undefined)
     }
     // A subagent's report that claims it is done: checked against its own last steps (workerGate). Its turn end is no main one.
     if (e.agentId !== undefined) {
@@ -1250,7 +1291,7 @@ export function hooks(on: On, shape: Shape) {
               {note.tag}
             </Text>
             {st.band.length > 1 ? <Text color="subtle">{` ${st.at + 1}/${st.band.length}`}</Text> : null}
-            <Text color="subtle">{note.from === undefined ? ' · ' : ` · ${note.from.place || 'another session'} · `}</Text>
+            <Text color="subtle">{note.from === undefined ? ' · ' : ` · ${whence(note.from)} · `}</Text>
           </Box>
           <Text wrap="wrap">{note.note}</Text>
         </Box>

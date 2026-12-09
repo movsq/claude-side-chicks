@@ -106,9 +106,12 @@ surfaces, prompt box) through `claude-code/testing`.
     messages it later, and so does any session whose chain of parents reaches a scheduled task's run (`scheduledTaskId`).
   - **Relay** (`relay`): `$.store` `active` names the session the person last typed in. A note shown elsewhere goes to
     `inbox`, addressed (`to`) to the parent session when there is one, else to whoever is active. A session takes the notes
-    addressed to it (turn ends and a 15 s poll), and the unaddressed ones while active, and shows them marked with their
-    project; their action names the source session. Taken notes queue behind the band and move in as `BAND_MAX` leaves room
-    (`fill`); they carry the source's `loggedAt`, so buttons pressed on them mark the source's log entry (`$.store` is shared).
+    addressed to it (typed prompts, turn ends and a 15 s poll: `poll`), and the unaddressed ones while active, and shows them
+    marked with their project and the source session's title (`whence`, the title from `titleOf` at `spread`); their action
+    names the source session. Taken notes queue behind the band and move in as `BAND_MAX` leaves room (`fill`); they carry
+    the source's `loggedAt`, so buttons pressed on them mark the source's log entry (`$.store` is shared). The same note then
+    sits in two bands: a clearing press on either (`clearing`: Dismiss, Close, the action, the understood button) is on that
+    entry, and the other session's next `poll` drops its copy (`dropHandled`), so one note never counts two ignores.
   - **Notification** (`notifyAfterMs`): a note shown while the person is active elsewhere raises `$.ui.notify`, held that
     long with `untilBack`.
   - **Subagent reports** (`workerGate`): a subagent's final report that matches is checked (trigger `worker`) with the report
