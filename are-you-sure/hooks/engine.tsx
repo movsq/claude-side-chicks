@@ -593,6 +593,8 @@ export function hooks(on: On, shape: Shape) {
       name: shape.name,
       description: `${shape.about}: off/on (this session), sample, notes, or status with no argument`,
       argumentHint: '[on|off|sample|notes]',
+      // Runs while a turn is in flight instead of queueing behind it: every answer reads or sets this mod's own state only.
+      immediate: true,
     })
     return next(e)
   })

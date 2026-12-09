@@ -22,7 +22,7 @@ notes; this mod brings the same idea to the desktop app.
 ## How a check works
 
 - A check is one extra model call, a *fork*, that resends the conversation exactly as Claude last sent it, so the API
-  serves it from the prompt cache, and adds a short question (see below for effort). It answers `NONE` or one note in at most 50–60 words.
+  serves it from the prompt cache, and adds a short question (see below for effort). It answers `NONE` or one note of at most the mod's `maxWords` (35 for you-should-know, 50 for are-you-sure).
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count.
@@ -186,7 +186,7 @@ claude --plugin-dir ./doubter
 ```
 
 `tests/run` checks that the engine copy matches `template/`'s, that the names agree, that the mod is listed in
-`.claude-plugin/marketplace.json`, then runs `claude plugin validate` and the mod's 14 tests. A full run takes a few seconds. In the session, `/doubter sample` shows your sample note. A session started with `--plugin-dir` reloads the mod
+`.claude-plugin/marketplace.json`, then runs `claude plugin validate` and the engine's tests against your shape (about 40; the count depends on the shape). A full run takes a few seconds. In the session, `/doubter sample` shows your sample note. A session started with `--plugin-dir` reloads the mod
 when you save a file.
 
 ## Contributing

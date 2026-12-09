@@ -690,6 +690,18 @@ test('a low-effort fork that writes more to the cache than it reads stops low ef
   expect(rig.calls.efforts).toEqual([shape.effort === 'low' ? 'low' : undefined, undefined])
 })
 
+test('/<name> runs mid-turn instead of waiting for the turn to end', async ($, on) => {
+  engine(on, NOTE)
+  const specs: { name: string; immediate?: true }[] = []
+  on('command.register', (_, e) => {
+    specs.push(e)
+    return { value: { command: e.name } } as never
+  })
+  on('session.start', (_, e) => e as never)
+  await $.session.start({ cwd: '/' } as never)
+  expect(specs.find(s => s.name === shape.name)?.immediate).toBe(true)
+})
+
 test('instructions and parse: the explainer only when the shape asks for one; understood topics are listed', async () => {
   const text = instructions(shape, [], '', ['Known thing'])
   expect(text).toContain('already understand these')

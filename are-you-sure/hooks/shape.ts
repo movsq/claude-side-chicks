@@ -1,8 +1,8 @@
 import type { Shape } from './engine'
 
 // are-you-sure: when Claude states something confidently that you are about to rely on, and nothing in the conversation backs
-// it, this puts the doubting question in front of you ("Are you sure the fork is cached like the CLI's? I don't want to burn
-// usage for nothing"), with a button that drops it into the prompt box. Checked once per turn, at its end, where the claim is.
+// it, this puts the doubting question in front of you ("Are you sure the old backups were already copied? You deleted the
+// originals right after"), with a button that drops it into the prompt box. Checked once per turn, at its end, where the claim is.
 // The engine and what each field means: engine.tsx (Shape) and template/hooks/shape.ts.
 
 export const shape: Shape = {
@@ -49,11 +49,12 @@ export const shape: Shape = {
   sample: {
     tag: 'Are you sure?',
     topic: 'sample',
-    note: "Are you sure the side check is served from the prompt cache like the CLI's? I don't want to burn my usage for nothing. Check before we rely on it.",
+    // Made up on purpose: a sample about the mod itself or the person's account reads as a real alarm.
+    note: 'Are you sure the old backups were already copied to the new bucket? You deleted the originals right after. Check before anything else gets cleaned up.',
     explain:
-      '**The cache claim was never checked**\n\n- Claude said the side check reads the conversation from the prompt cache.'
-      + '\n- Nothing above shows it: no token counts, no docs.\n- **If it is wrong, every check pays full price for the whole'
-      + ' conversation.**\n- Quickest check: run /are-you-sure and look at the cache read and cache write totals.',
+      '**The copy was never checked**\n\n- Claude said the old backups were already in the new storage bucket, then deleted'
+      + ' the originals.\n- Nothing above shows it: no listing of the new bucket, no file count.\n- **If it is wrong, those'
+      + ' backups are gone for good.**\n- Quickest check: list both buckets and compare the file counts and sizes.',
   },
 
   freeIgnores: 2,

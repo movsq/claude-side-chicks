@@ -85,6 +85,8 @@ surfaces, prompt box) through `claude-code/testing`.
 
 ## Behaviour the tests pin
 
+- `/<mod>` is registered `immediate`: typed mid-turn it runs at once instead of queueing behind the turn. Every answer it gives
+  reads or sets the mod's own state only, so nothing in it may depend on where the turn is.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - Requests since the last check carry over between turns. `minGapMinutes` null: at most one check per turn. Else any number
