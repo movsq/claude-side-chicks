@@ -30,8 +30,8 @@ tests/run are-you-sure       # one or more mods by folder name
 ./new-mod <name>             # then edit <name>/hooks/shape.ts, the description in plugin.json, and marketplace.json
 ./sync-engine                # after changing template/hooks/engine.tsx or engine.test.tsx
 claude --plugin-dir ./<mod>  # try a mod in a real session (watched: saving reloads it)
-                             #   then /<mod> sample shows the shape's sample note (no fork, free; twice = two notes, for the
-                             #   1/2 counter and Next note); /<mod> = status + token totals
+                             #   then /<mod> sample shows the shape's sample note (no fork, free; again = one more, for the
+                             #   1/2 counter and Older / Newer); /<mod> = status + token totals
 ```
 
 Needs the `claude` CLI on PATH. The tests never call a model: `engine.test.tsx` stands in for the engine (fork, store,
@@ -108,8 +108,8 @@ surfaces, prompt box) through `claude-code/testing`.
     `inbox`, addressed (`to`) to the parent session when there is one, else to whoever is active. A session takes the notes
     addressed to it (typed prompts, turn ends and a 15 s poll: `poll`), and the unaddressed ones while active, and shows them
     marked with their project and the source session's title (`whence`, the title from `titleOf` at `spread`); their action
-    names the source session. Taken notes queue behind the band and move in as `BAND_MAX` leaves room (`fill`); they carry
-    the source's `loggedAt`, so buttons pressed on them mark the source's log entry (`$.store` is shared). The same note then
+    names the source session. Taken notes join the band at once (no limit there, and they never count toward
+    `OWN_WAITING_MAX`, so they can't stop this session's checks); they carry the source's `loggedAt`, so buttons pressed on them mark the source's log entry (`$.store` is shared). The same note then
     sits in two bands: a clearing press on either (`clearing`: Dismiss, Close, the action, the understood button) is on that
     entry, and the other session's next `poll` drops its copy (`dropHandled`), so one note never counts two ignores.
   - **Notification** (`notifyAfterMs`): a note shown while the person is active elsewhere raises `$.ui.notify`, held that
@@ -133,8 +133,11 @@ surfaces, prompt box) through `claude-code/testing`.
   still running (a stub request that sleeps or awaits costs ~0.5–1 s each), and a test may not answer `clock.now` beside it.
 - A note stays in the band until a button clears it (action, understood, Dismiss). Typed prompts never clear one: a click on an
   answer button under the agent's question submits a prompt like any other, and the note has to survive it.
-- A note found while one is still in the band waits behind it: `BAND_MAX` (2) at once, one on screen with a `1/2` counter and a
-  Next note button. No check starts while both slots are full, so no fork's answer is paid for and thrown away.
+- The band is a list with no limit: one note on screen, a `2/5` counter, Older / Newer to step (a new note joins at the end,
+  so the person keeps reading the one they were on). No check starts while `OWN_WAITING_MAX` (2) of this session's own
+  notes wait there (`ownWaiting`), so no fork is paid for while notes go unread. Relayed copies, samples and the question
+  don't count. Until 2026-12-09 the band had 2 slots that both relayed and own notes filled, so two copies from other sessions
+  stopped this session's checks; relayed notes beyond the slots queued and refilled each freed slot at once.
 - Backoff: Dismiss is the ignore it counts (nothing else clears a note); after `freeIgnores` dismissed in a row, skip 1, 2, 4 …
   `skipCap` checks. The action, the understood button and opening the explainer reset it, and Close on an open explainer counts
   as neither. Back folds the explainer away (the note as at first); a Dismiss on a note whose explainer was ever opened counts
@@ -142,7 +145,7 @@ surfaces, prompt box) through `claude-code/testing`.
 - At `askAt` (`freeIgnores`, at least 1) dismissed in a row the band asks instead of guessing (an `isAsk` entry in front):
   Mute this session (as `/<mod> off`), Keep them coming (count reset, Dismiss counts nothing for the rest of the session) or
   Fewer notes, which 0 also picks (the count goes one past `askAt`, so the backoff starts and it doesn't ask again until a
-  reset). The answer is written onto the dismissed note's log entry. Not asked when the band is full or muted: the guess stands.
+  reset). The answer is written onto the dismissed note's log entry. Not asked when muted: the guess stands.
 - The understood button means "I know, and don't need it now", not "I'll catch it myself every time" (the owner's call,
   2026-12-09). The press on the note's log entry is the record: for the rest of the session the topic is listed to the fork
   (`understood`) and a note on it is a `duplicate`. A new session starts without it.
@@ -189,5 +192,5 @@ surfaces, prompt box) through `claude-code/testing`.
   default (its own lines only). Before 2026-12-09 both were global `$.store` keys (`known`, `understood`, last 40 each);
   those keys are no longer read.
 - A prompt sent while a check runs doesn't drop its note: notes outlive prompts, and the fork is paid for. A note is `stale`
-  only when the band filled up meanwhile, `muted` when `/<mod> off` came in meanwhile. A shown one goes into the band with
+  only when `OWN_WAITING_MAX` of this session's notes came to wait meanwhile, `muted` when `/<mod> off` came in meanwhile. A shown one goes into the band with
   no await after the outcome is decided, so nothing slips in between.

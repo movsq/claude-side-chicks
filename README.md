@@ -35,8 +35,9 @@ notes; this mod brings the same idea to the desktop app.
   prompt, answering Claude's question or starting a new turn doesn't clear it.
 - Claude's next-step box (the one with reply buttons) hides the note while it is open. The app does that, not the mod.
   Your next message brings the note back, and the note is in `/<mod> show` and `/<mod> notes` either way.
-- If a check finds something while a note is still up, the new note waits behind it: the band says `1/2` and a
-  **Next note** button switches between the two. While both wait, no check runs.
+- If a check finds something while a note is still up, the new note joins it: the band says `1/2`, and **Older** and
+  **Newer** move between them. While two notes of the session's own are waiting, no check runs, so you don't pay for
+  notes you haven't read yet. Notes copied over from other sessions don't count toward that.
 - After you dismiss two notes in a row, the band asks instead of guessing why: **Mute this session**, **Keep them
   coming** (no backing off for the rest of the session) or **Fewer notes** (also what **0** picks). Fewer notes makes
   the mod skip 1 check, then 2, 4, up to 16 as you keep dismissing. Pressing a note's button or **I know this**, or
@@ -44,7 +45,7 @@ notes; this mod brings the same idea to the desktop app.
 - It doesn't repeat a topic it already showed in the session, and it leaves alone any topic you pressed **I know this** on.
   Both hold for that session only: a new session starts fresh, since **I know this** means "not now", not "never again".
 - Every note a check writes is logged, including ones the band never showed: a repeat of an earlier topic, or one that
-  arrived while two notes were already waiting. The log has no count limit: it keeps every note from every session until it
+  arrived while two of the session's notes were already waiting. The log has no count limit: it keeps every note from every session until it
   holds about 2 MB, more than a year of notes at a few a day, and only then drops the oldest. `/<mod> notes` lists the
   last 10 from the current session (`/<mod> notes all`: from every session, each with its session's title). Each entry also
   records the buttons you pressed on it, in order, for example `pressed Show more → Discuss in chat`.
@@ -140,7 +141,7 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | --- | --- |
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
-| `/<mod> sample` | Shows the mod's sample note so you can see the look. It costs nothing, and its buttons change nothing: **I know this** on a sample remembers no topic. Run it twice to get two notes and see the `1/2` counter and **Next note**. |
+| `/<mod> sample` | Shows the mod's sample note so you can see the look. It costs nothing, and its buttons change nothing: **I know this** on a sample remembers no topic. Run it again for another one, to see the `1/2` counter and **Older** / **Newer**. |
 | `/<mod> show` | Puts every note from this session back in the band to read again, newest first (**Older**, **Newer**), with what became of each. A note you marked **I know this** says so, with **Undo I know this** to let the mod flag that topic again in this session. Nothing you press there counts as ignoring a note. |
 | `/<mod> notes` | Lists the last 10 notes it wrote in this session, newest first, with the reason for any it never showed and the buttons you pressed on each. |
 | `/<mod> notes all` | The same across every session, each note with the title of the session that wrote it. |

@@ -9,8 +9,9 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // there it runs at the session's level too. It answers NONE or one note; the note sits in the band above the prompt
 // until a button clears it: the action (puts a prompt in the prompt box), the understood button, or Dismiss. Nothing else takes a
 // note away — typed prompts, answered questions and new turns all leave it where it is.
-// A note found while one is still in the band waits behind it: the band holds BAND_MAX of them, shows one at a time with a 1/2
-// counter and switches with Next note. No check runs while both slots are full, so nothing a fork wrote is thrown away.
+// A note found while one is still in the band joins it: the band is a list, one note on screen with a 2/5 counter, Older and
+// Newer to move through it. No check runs while OWN_WAITING_MAX of this session's own notes wait there, so the mod doesn't pay
+// for notes nobody is reading; notes relayed from other sessions don't count toward it.
 //
 // When: mid-turn once shape.everyRequests main-loop requests ran since the last check, counted across turns; at turn end once
 // shape.turnEndMin did, or the turn itself ran that many (a mid-turn fork lags a step behind and never sees the final reply,
@@ -111,8 +112,9 @@ export type Shape = {
   notifyAfterMs: number | null
 }
 
-// Notes the band holds at once: the one it shows and one waiting behind it. Full, it stops checking rather than drop either.
-const BAND_MAX = 2
+// This session's own notes waiting in the band that stop new checks: the person isn't reading them yet, so another fork would
+// only add to the pile. Notes relayed from other sessions and samples don't count: those must never silence this session.
+const OWN_WAITING_MAX = 2
 const EXPLAIN_MAX = 4_000
 const CHECKS_KEPT = 50
 // Every note a fork writes is logged, shown or not, with the buttons pressed on it: /<name> notes reads them back.
@@ -146,7 +148,7 @@ type Relay = { from: string; place: string; title?: string; at: number; note: No
 type Check = {
   at: number
   trigger: 'step' | 'end' | 'worker'
-  // stale: the band filled up while the fork ran; muted: /<name> off came in while it ran.
+  // stale: OWN_WAITING_MAX of this session's notes came to wait while the fork ran; muted: /<name> off came in while it ran.
   outcome: 'shown' | 'none' | 'duplicate' | 'stale' | 'muted' | 'skipped' | 'failed'
   ms: number
   // The effort the fork ran at: 'low' when it asked for low, 'session' when it named none. Not on skipped checks.
@@ -192,7 +194,7 @@ type TurnEnd = { turnId: string; answer: string; requests: number }
 
 // Per session (one register call); a reload starts it over, $.store keeps the rest.
 type State = {
-  // Oldest first, at most BAND_MAX; `at` is the one on screen.
+  // Oldest first, no limit (OWN_WAITING_MAX limits the checks instead); `at` is the one on screen.
   band: Pinned[]
   at: number
   // The person's first typed message with words of their own (ownWords; '' until then): the fork's language sample.
@@ -229,8 +231,6 @@ type State = {
   // The session's first prompt came from one of shape.spawnedOrigins; only the first decides.
   isSpawned: boolean
   firstOrigin: string | undefined
-  // Relayed notes waiting for room in the band, oldest first.
-  queue: Pinned[]
   // Who this session is, looked up once: its id, the desktop app's id for it and for the session that started it (none when
   // detached, outside the app, or under a scheduled task's run), and its project folder's name, shown beside a relayed note.
   identity: Promise<string> | undefined
@@ -268,7 +268,6 @@ const fresh = (): State => ({
   review: undefined,
   isSpawned: false,
   firstOrigin: undefined,
-  queue: [],
   identity: undefined,
   sessionId: '',
   localId: undefined,
@@ -620,11 +619,11 @@ async function pull(st: State, shape: Shape, $: EngineInterface) {
   const kept = fresh.filter(r => !isMine(r) && !(isActive && r.from === id && r.to === undefined))
   if (kept.length !== all.length) await $.store.set('inbox', kept)
   if (taken.length === 0) return
-  st.queue.push(...taken.map(r => ({
+  st.band.push(...taken.map(r => ({
     note: { ...r.note, from: { sessionId: r.from, place: r.place, ...(r.title === undefined ? {} : { title: r.title }) } },
     isExpanded: false, isSample: false, loggedAt: r.loggedAt,
   })))
-  fill(st, $)
+  $.ui.invalidate('ui.render')
 }
 
 // Where a relayed note came from, beside its tag: the project and the session's title ("dotware · Strata updates review").
@@ -637,18 +636,16 @@ const whence = (from: NonNullable<Note['from']>) =>
 // each writes its presses onto the same log entry: one of these on either clears the other within a poll (dropHandled).
 const clearing = (shape: Shape) => ['Dismiss', 'Close', shape.action.label, ...(shape.knownLabel === null ? [] : [shape.knownLabel])]
 
-// The other copy of a note the person already handled: out of the band (or the queue) without a press of its own, so one
+// The other copy of a note the person already handled: out of the band without a press of its own, so one
 // note never counts two ignores. Read off the log, which every session shares; the question after dismissing (isAsk) carries
 // the dismissed note's loggedAt and is left alone.
 async function dropHandled(st: State, shape: Shape, $: EngineInterface) {
   const isCopy = (p: Pinned) => !p.isSample && p.isAsk !== true && p.loggedAt !== undefined
-  if (![...st.band, ...st.queue].some(isCopy)) return
+  if (!st.band.some(isCopy)) return
   const presses = new Set(clearing(shape))
   const handled = new Set((await readLog($)).filter(e => e.did?.some(d => presses.has(d)) === true).map(e => e.at))
   const isHandled = (p: Pinned) => isCopy(p) && handled.has(p.loggedAt ?? NaN)
-  st.queue = st.queue.filter(p => !isHandled(p))
   for (const p of st.band.filter(isHandled)) drop(st, $, p)
-  fill(st, $)
 }
 
 // Every RELAY_POLL_MS, each typed prompt and each turn end: relayed notes in, handled copies out.
@@ -658,12 +655,8 @@ async function poll(st: State, shape: Shape, $: EngineInterface) {
   await dropHandled(st, shape, $)
 }
 
-// Relayed notes move into the band as it has room, oldest first.
-function fill(st: State, $: EngineInterface) {
-  if (st.isMuted || st.queue.length === 0 || st.band.length >= BAND_MAX) return
-  while (st.band.length < BAND_MAX && st.queue.length > 0) st.band.push(st.queue.shift() as Pinned)
-  $.ui.invalidate('ui.render')
-}
+// This session's own notes waiting in the band: what OWN_WAITING_MAX counts. Not a relayed note, a sample or the question.
+const ownWaiting = (st: State) => st.band.filter(p => !p.isSample && p.isAsk !== true && p.note.from === undefined).length
 
 const brief = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text)
 
@@ -687,7 +680,7 @@ async function workerSteps($: EngineInterface, agentId: string): Promise<string>
 // most WORKER_CHECKS_PER_TURN per main turn.
 async function checkWorker(st: State, shape: Shape, $: EngineInterface, agentId: string, report: string) {
   await me(st, shape, $)
-  if (!isWatched(st, shape) || st.isMuted || st.isChecking || st.band.length >= BAND_MAX) return
+  if (!isWatched(st, shape) || st.isMuted || st.isChecking || ownWaiting(st) >= OWN_WAITING_MAX) return
   if (st.workerChecks >= WORKER_CHECKS_PER_TURN) return
   st.workerChecks += 1
   const steps = await workerSteps($, agentId)
@@ -697,7 +690,7 @@ async function checkWorker(st: State, shape: Shape, $: EngineInterface, agentId:
 async function check(
   st: State, shape: Shape, $: EngineInterface, trigger: Check['trigger'], turnId: string, lastReply = '', worker?: Worker,
 ) {
-  if (st.isMuted || st.isChecking || st.band.length >= BAND_MAX) return
+  if (st.isMuted || st.isChecking || ownWaiting(st) >= OWN_WAITING_MAX) return
   if (trigger !== 'worker' && shape.minGapMinutes === null && st.checkedTurn === turnId) return
   // Claimed before the first await, so a second trigger in the meantime returns above.
   st.isChecking = true
@@ -754,12 +747,11 @@ async function check(
     const outcome: Check['outcome'] =
       found === null ? 'none'
       : st.isMuted ? 'muted'
-      : st.band.length >= BAND_MAX ? 'stale'
+      : ownWaiting(st) >= OWN_WAITING_MAX ? 'stale'
       : [...known, ...understood].some(t => norm(t) === norm(found.topic)) ? 'duplicate'
       : 'shown'
-    // Into the band with no await since the outcome was decided, so /<name> sample or off can't slip in between and overfill
-    // or mute the band. Behind whatever the band already shows: the person keeps reading the note they were on, 1/2 says one
-    // more waits.
+    // Into the band with no await since the outcome was decided, so /<name> off can't slip in between and mute the band. At the
+    // end of the list: the person keeps reading the note they were on, and the counter says one more came.
     if (outcome === 'shown' && found !== null) {
       st.band.push({ note: found, isExpanded: false, isSample: false, loggedAt: startedAt })
       $.ui.invalidate('ui.render')
@@ -800,7 +792,7 @@ async function closeTurn(st: State, shape: Shape, $: EngineInterface, end: TurnE
   else await check(st, shape, $, 'end', end.turnId, end.answer)
 }
 
-// Empty the band: /<name> off. A review open in it goes too; relayed notes still waiting stay queued for /<name> on.
+// Empty the band: /<name> off. A review open in it goes too, and so do relayed copies (the originals stay in their sessions).
 function clear(st: State, $: EngineInterface) {
   st.band = []
   st.at = 0
@@ -809,7 +801,7 @@ function clear(st: State, $: EngineInterface) {
 }
 
 // Take a note out of the band: the one its button was drawn with, not whichever is on screen when the press lands (a press
-// between Next note and the redraw would hit the other one). False when it is already gone, so a second press does nothing.
+// between Older / Newer and the redraw would hit another). False when it is already gone, so a second press does nothing.
 function drop(st: State, $: EngineInterface, pinned: Pinned) {
   const i = st.band.indexOf(pinned)
   if (i === -1) return false
@@ -817,13 +809,12 @@ function drop(st: State, $: EngineInterface, pinned: Pinned) {
   if (i < st.at) st.at -= 1
   st.at = Math.max(0, Math.min(st.at, st.band.length - 1))
   $.ui.invalidate('ui.render')
-  fill(st, $)
   return true
 }
 
-// Next note: switch between the note on screen and the one waiting behind it.
-function flip(st: State, $: EngineInterface) {
-  if (st.band.length > 1) st.at = (st.at + 1) % st.band.length
+// Older / Newer: one step through the band's notes.
+function step(st: State, $: EngineInterface, by: number) {
+  st.at = Math.max(0, Math.min(st.band.length - 1, st.at + by))
   $.ui.invalidate('ui.render')
 }
 
@@ -886,10 +877,10 @@ const ANSWERS = { mute: 'Mute this session', keep: 'Keep them coming', fewer: 'F
 // Dismissed notes in a row that bring up the question: freeIgnores, the last dismiss before the backoff would start skipping.
 export const askAt = (shape: Shape) => Math.max(1, shape.freeIgnores)
 
-// Ask instead of guessing why the person dismissed: in the band, in front, where the dismissed note was. Not when the band is
-// full (a check filled the freed slot meanwhile) or muted: then the guess stands, the backoff as before.
+// Ask instead of guessing why the person dismissed: in the band, on screen. Not when muted: then the guess stands, the backoff as
+// before.
 function askFewer(st: State, shape: Shape, $: EngineInterface, n: number, loggedAt: number | undefined) {
-  if (st.isMuted || st.band.length >= BAND_MAX) return
+  if (st.isMuted) return
   const note = { tag: shape.name, topic: '', note: `You dismissed ${n === 1 ? 'a note' : `${n} notes in a row`}. Fewer notes from now on?` }
   st.band.push({ note, isExpanded: false, isSample: false, loggedAt, isAsk: true })
   st.at = st.band.length - 1
@@ -1095,7 +1086,6 @@ export function hooks(on: On, shape: Shape) {
     if (arg === 'off' || arg === 'on') {
       st.isMuted = arg === 'off'
       if (st.isMuted) clear(st, $)
-      else fill(st, $)
       return {
         text: st.isMuted
           ? `Muted in this session. To turn ${shape.name} off for good, disable the plugin.`
@@ -1103,8 +1093,7 @@ export function hooks(on: On, shape: Shape) {
       }
     }
     if (arg === 'sample') {
-      if (st.band.length >= BAND_MAX) return { text: `The band is full (${BAND_MAX} notes). Dismiss one to make room.` }
-      // Run twice to see what two notes look like: the second says so in its text, or Next note would look like it did nothing.
+      // Run twice to see what two notes look like: the second says so in its text, or Newer would look like it did nothing.
       const isSecond = st.band.length > 0
       const note = isSecond
         ? { ...shape.sample, topic: `${shape.sample.topic} 2`, note: `${shape.sample.note} This is the second one.` }
@@ -1113,8 +1102,8 @@ export function hooks(on: On, shape: Shape) {
       $.ui.invalidate('ui.render')
       return {
         text: isSecond
-          ? `Second sample note shown: the band says 1/${st.band.length} and Next note switches between them.`
-          : 'Sample note shown above the prompt. Run it again for a second one, to see the counter and Next note.',
+          ? `Another sample note in the band: it says ${st.at + 1}/${st.band.length}, and Older / Newer move between them.`
+          : 'Sample note shown above the prompt. Run it again for a second one, to see the counter and Older / Newer.',
       }
     }
     const [verb, more] = arg.split(/\s+/)
@@ -1281,8 +1270,9 @@ export function hooks(on: On, shape: Shape) {
       buttons.push({ key: 'act', label: shape.action.label, onPress: () => act(st, shape, $, pinned) })
     }
     if (!isAsk && isExpanded) buttons.push({ key: 'back', label: BACK, onPress: () => collapse(st, $, pinned) })
-    // One more waits behind this one: switch to it instead of losing it.
-    if (st.band.length > 1) buttons.push({ key: 'next', label: 'Next note', onPress: () => flip(st, $) })
+    // More notes in the band: step through them.
+    if (st.at > 0) buttons.push({ key: 'older', label: 'Older', onPress: () => step(st, $, -1) })
+    if (st.at < st.band.length - 1) buttons.push({ key: 'newer', label: 'Newer', onPress: () => step(st, $, 1) })
     return (
       <Box flexDirection="column" marginTop={1}>
         <Box flexDirection="row" alignItems="flex-start">

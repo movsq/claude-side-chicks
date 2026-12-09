@@ -357,7 +357,7 @@ test('Dismiss is written on the note too, and a sample records nothing', async (
   expect((rig.store.get('notes') as unknown[]).length).toBe(1)
 })
 
-test('a second note waits behind the first, Next note switches, and nothing is checked while both slots are full', async ($, on) => {
+test('a second note joins the band, Older / Newer move between them, and two of its own waiting stop the checks', async ($, on) => {
   const rig = engine(on, NOTE)
   await turn($, rig, 't1', N)
   rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Second thing', note: 'A newer note arrived.' })
@@ -366,24 +366,28 @@ test('a second note waits behind the first, Next note switches, and nothing is c
   expect(outcomes(rig)).toEqual(['shown', 'shown'])
 
   const ui = await band($, SURFACE)
-  // The first note keeps the screen; the counter says one more is waiting.
+  // The first note keeps the screen; the counter says one more came.
   expect((await ui.find({ type: 'Box' }))?.text).toContain('We set effort to medium.')
   expect((await ui.find({ type: 'Box' }))?.text).toContain('1/2')
-  await ui.press({ key: 'next' })
+  expect(await ui.find({ key: 'older' })).toBe(undefined)
+  await ui.press({ key: 'newer' })
   expect((await ui.find({ type: 'Box' }))?.text).toContain('A newer note arrived.')
   expect((await ui.find({ type: 'Box' }))?.text).toContain('2/2')
+  expect(await ui.find({ key: 'newer' })).toBe(undefined)
+  expect(await ui.find({ key: 'older' })).not.toBe(undefined)
   await ui.unmount()
 
-  // Both slots full: no fork, however long the next turn runs.
+  // Two of this session's own notes unread: no fork, however long the next turn runs.
   await turn($, rig, 't3', 2 * N + 1)
   expect(rig.calls.forks).toBe(2)
 
-  // Dismissing the one on screen leaves the other alone in the band, with no counter and no Next note.
+  // Dismissing the one on screen leaves the other alone in the band, with no counter and no Older / Newer.
   const ui2 = await band($, SURFACE)
   await ui2.press({ key: 'dismiss' })
   expect((await ui2.find({ type: 'Box' }))?.text).toContain('We set effort to medium.')
   expect((await ui2.find({ type: 'Box' }))?.text).not.toContain('1/2')
-  expect(await ui2.find({ key: 'next' })).toBe(undefined)
+  expect(await ui2.find({ key: 'older' })).toBe(undefined)
+  expect(await ui2.find({ key: 'newer' })).toBe(undefined)
   await ui2.unmount()
   expect(await hasNote($)).toBe(true)
 })
@@ -455,30 +459,32 @@ test('/<name> off mutes this session only, saving nothing; status sums the token
   expect(text).toContain(`/${shape.name} off`)
 })
 
-test('/<name> sample shows the sample note without a fork; twice shows the counter, and neither is an ignore', async ($, on) => {
+test("/<name> sample shows the sample note without a fork; again shows the counter; samples are no ignore and stop no check", async ($, on) => {
   const rig = engine(on, 'NONE')
   on('command.run', () => ({ text: '' }) as never)
   expect((await $.command.run(cmd('sample'))).text).toContain('Run it again')
   const ui = await band($, SURFACE)
   expect((await ui.find({ type: 'Box' }))?.text).toContain(shape.sample.note)
   expect((await ui.find({ type: 'Box' }))?.text).not.toContain('1/2')
-  expect(await ui.find({ key: 'next' })).toBe(undefined)
+  expect(await ui.find({ key: 'newer' })).toBe(undefined)
   await ui.unmount()
+  expect(rig.calls.forks).toBe(0)
 
-  expect((await $.command.run(cmd('sample'))).text).toContain('Second sample')
+  expect((await $.command.run(cmd('sample'))).text).toContain('Another sample note')
   const ui2 = await band($, SURFACE)
   expect((await ui2.find({ type: 'Box' }))?.text).toContain('1/2')
-  await ui2.press({ key: 'next' })
+  await ui2.press({ key: 'newer' })
   expect((await ui2.find({ type: 'Box' }))?.text).toContain('2/2')
   expect((await ui2.find({ type: 'Box' }))?.text).toContain('This is the second one.')
-  // A third has nowhere to go, and dismissing a sample tells the backoff nothing.
-  expect((await $.command.run(cmd('sample'))).text).toContain('band is full')
-  await ui2.press({ key: 'dismiss' })
-  await ui2.press({ key: 'dismiss' })
+  // A third joins too, and samples never stop this session's own checks.
+  expect((await $.command.run(cmd('sample'))).text).toContain('Another sample note')
+  await turn($, rig, 't1', N)
+  expect(rig.calls.forks).toBe(1)
+  // Dismissing a sample tells the backoff nothing.
+  for (let i = 0; i < 3; i++) await ui2.press({ key: 'dismiss' })
   await ui2.unmount()
   expect(await hasNote($)).toBe(false)
   expect(rig.store.get('ignoredInARow')).toBe(undefined)
-  expect(rig.calls.forks).toBe(0)
 })
 
 test('every note a fork writes is logged, shown or not, and /<name> notes reads them back', async ($, on) => {
@@ -867,17 +873,17 @@ test('a sample is inert: no button on it touches understood, the backoff or the 
   expect(rig.store.get('notes')).toBe(undefined)
 })
 
-// What this pins: after Next note, Dismiss takes the note on screen and marks that note's own log entry, the other stays. What it
-// can't stage: a press landing on a drawing older than the last Next note, which is why handlers take the note they were drawn
+// What this pins: after Newer, Dismiss takes the note on screen and marks that note's own log entry, the other stays. What it
+// can't stage: a press landing on a drawing older than the last Older / Newer, which is why handlers take the note they were drawn
 // with — ui.press always presses the current drawing (an index-based Dismiss passes this test too, checked).
-test('after Next note, Dismiss takes the note on screen and marks its own entry', async ($, on) => {
+test('after Newer, Dismiss takes the note on screen and marks its own entry', async ($, on) => {
   const rig = engine(on, NOTE)
   await turn($, rig, 't1', N)
   rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Second thing', note: 'A newer note arrived.' })
   await turn($, rig, 't2', N)
   const first = await band($, SURFACE)
   const other = await band($, SURFACE)
-  await other.press({ key: 'next' })
+  await other.press({ key: 'newer' })
   await other.unmount()
   const drawn = (await first.find({ type: 'Box' }))?.text ?? ''
   await first.press({ key: 'dismiss' })
@@ -1163,7 +1169,7 @@ if (shape.relay) {
     const ui = await band($, SURFACE)
     const text = async () => (await ui.find({ type: 'Box' }))?.text ?? ''
     expect(await text()).toContain('Relayed 1.')
-    expect(await text()).toContain('1/2')
+    expect(await text()).toContain('1/3')
     // The session it came from: the action on note 1, and later a look at note 3's explainer (no clearing press).
     const notes = rig.store.get('notes') as { at: number; did?: string[] }[]
     rig.store.set('notes', notes.map(e => (e.at === 1 ? { ...e, did: [shape.action.label] } : e.at === 3 ? { ...e, did: ['Back'] } : e)))
@@ -1171,10 +1177,10 @@ if (shape.relay) {
     // The next poll (every 15 s, each typed prompt, each turn end).
     await $.prompt.submit({ text: 'later', ...typed })
     await rig.clock.advance(0)
-    // Note 1 is gone here too, note 3 moves into the slot it left, and nothing counted as an ignore.
+    // Note 1 is gone here too, and nothing counted as an ignore.
     expect(await text()).not.toContain('Relayed 1.')
     expect(await text()).toContain('1/2')
-    await ui.press({ key: 'next' })
+    await ui.press({ key: 'newer' })
     expect(await text()).toContain('Relayed 3.')
     expect(rig.store.get('ignoredInARow')).toBe(ignored)
     // A press here goes onto the same entry, which is what the other session reads.
@@ -1185,17 +1191,20 @@ if (shape.relay) {
 }
 
 if (shape.relay) {
-  test('relayed notes beyond the band wait and move in as a button makes room', async ($, on) => {
-    const rig = engine(on, 'NONE')
+  test("relayed notes all join the band, and however many there are, this session's own checks still run", async ($, on) => {
+    const rig = engine(on, NOTE)
     const at = Date.now()
     rig.store.set('inbox', [1, 2, 3].map(i => ({ from: OTHER, place: 'p', at, note: { tag: TAG, topic: `t${i}`, note: `Relayed ${i}.` } })))
     await $.prompt.submit({ text: 'hi', ...typed })
     await rig.clock.advance(0)
     const ui = await band($, SURFACE)
-    expect((await ui.find({ type: 'Box' }))?.text).toContain('1/2')
-    await ui.press({ key: 'dismiss' })
-    await ui.press({ key: 'next' })
-    expect((await ui.find({ type: 'Box' }))?.text).toContain('Relayed 3.')
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('1/3')
+    await turn($, rig, 't1', N)
+    expect(rig.calls.forks).toBe(1)
+    expect(outcomes(rig)).toEqual(['shown'])
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('1/4')
+    for (let i = 0; i < 3; i++) await ui.press({ key: 'newer' })
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('We set effort to medium.')
     await ui.unmount()
   })
 }
