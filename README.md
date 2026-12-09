@@ -26,9 +26,10 @@ notes; this mod brings the same idea to the desktop app.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count. are-you-sure also checks a session another one of yours started (see [Across sessions](#across-sessions)).
-- When a background task or a watched log wakes Claude and it only posts a short status line, that turn isn't checked:
-  there's nothing in it to flag, and a benchmark that wakes Claude for every result would otherwise pay for a check each
-  time. The wake-up that sums the run up is checked as usual.
+- A short reply to a wake-up that's one step of a series isn't checked: a watched log's event, a schedule's tick, or a
+  finished background job whose turn just starts the next one ("run 2 is going, about 5 minutes"). A benchmark that wakes
+  Claude for every result would otherwise pay for a check each time, and the next check still reads those replies. A
+  finished command or subagent whose turn starts nothing new is checked however short the reply: that reply is the result.
 - you-should-know waits at least 10 minutes between mid-turn checks, and any number fit in one turn, so a 40-minute turn
   gets a few, plus one at its end to see the final reply. After 10 minutes, a turn end checks whatever short turns left
   unchecked. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a

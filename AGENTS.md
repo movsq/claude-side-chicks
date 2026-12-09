@@ -89,12 +89,18 @@ surfaces, prompt box) through `claude-code/testing`.
   reads or sets the mod's own state only, so nothing in it may depend on where the turn is.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing,
   unless the shape watches started sessions (below).
-- A wake-up (a turn started by a `task-notification` or `scheduled-trigger` prompt: a background task or Monitor event, a
-  schedule, /loop; `WAKE_KINDS`) isn't checked at its end when its reply is under `WAKE_REPLY_MIN` (500) characters; its
-  requests carry over. A peer's message or a started session's `sdk` brief is a request, checked as usual. A benchmark
-  watched with a Monitor woke the owner's dotware session 42 times (69 wake-ups in all), and are-you-sure (`turnEndMin` 1)
-  forked at every one. Status lines there ran 26–405 characters, run summaries 888–4,263. Only a prompt that starts its own
-  turn (no `turnId`) sets the origin, read at the turn's first request (`isWakeUp`).
+- A wake-up that is one step of a series isn't checked at its end when its reply is under `WAKE_REPLY_MIN` (500) characters;
+  its requests carry over. A step (`wakeOf`, `startsJob`): a Monitor event (`task-notification` whose summary starts
+  `Monitor event:`), a `scheduled-trigger` (schedule, /loop), or a finished command or subagent (any other
+  `task-notification`) whose turn starts the next background job: a main-loop `tool.call` to Bash or Agent with
+  `run_in_background`, or to Monitor. A finished job whose turn starts nothing new is checked however short its reply (a
+  chain's last step or a one-off: its reply is the result). A peer's message or a started session's `sdk` brief is a request,
+  checked as usual. Only a prompt that starts its own turn (no `turnId`) sets what woke it, read at the turn's first request.
+  Why: a benchmark watched with a Monitor woke the owner's dotware session 42 times, and are-you-sure (`turnEndMin` 1) forked
+  at every one; Claude also chains one background command per run. Measured over the owner's transcripts (2026-12-09): 790 of
+  831 Monitor replies under 500 characters; short replies to finished commands, 191 starting the next job and 151 not; to
+  finished subagents, 13 of 312. A first cut skipped every short wake-up, subagents' too: workerGate had checked only 66 of
+  those 312 reports, and never the main agent's own claims in its reply ("verified independently in my own clone").
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - Across sessions (ported from a fork of this repo; are-you-sure only, all off in you-should-know and the template). A shape
   with all four fields off asks the desktop app nothing and behaves as before.

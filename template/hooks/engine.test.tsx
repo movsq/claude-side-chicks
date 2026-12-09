@@ -86,6 +86,8 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE], parent?: 
       : parentRecord
     return { result: { content: [{ type: 'text', text: JSON.stringify(record) }] } } as never
   })
+  on('tool.call', { tool: 'Bash' }, () => ({ result: { ref: 'r', result: {}, text: 'started' } }) as never)
+  on('tool.call', { tool: 'Monitor' }, () => ({ result: { ref: 'r', result: {}, text: 'watching' } }) as never)
   on('session.root', () => ({ value: '/Users/me/code/web-x' }) as never)
   on('session.messages', () => ({ value: WORKER_ROWS_SEEN }) as never)
   on('ui.notify', (_, e) => {
@@ -109,18 +111,28 @@ const typed = { wait: false, origin: { kind: 'composer' } } as const
 // One typed prompt, then a turn of `requests` model requests; settles the unawaited checks after each request and at the end.
 // `step` names the main loop's model and effort on every request (default: a model that takes effort per message).
 // `time`: how far the clock moves before the turn (default GAP, so each turn may check as it did before the gap existed) and
-// after each request (default 0).
+// after each request (default 0). `origin`: a typed prompt, a finished background command's notification, a finished
+// subagent's or a Monitor event's. `job`: a tool call made after the first request (a background job it starts, or not).
 async function turn(
   $: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {},
   step: { model?: string; effort?: 'high' | number } = {}, time: { before?: number; perRequest?: number } = {},
-  origin: 'composer' | 'task-notification' = 'composer',
+  origin: 'composer' | 'command-done' | 'agent-done' | 'monitor-event' = 'composer', job?: object,
 ) {
   await rig.clock.advance(time.before ?? GAP)
-  await $.prompt.submit({ text: `prompt ${turnId}`, ...typed, origin: { kind: origin } } as never)
+  const text = origin === 'monitor-event'
+    ? `<task-notification>\n<task-id>m1</task-id>\n<summary>Monitor event: "eval progress"</summary>\n<event>${turnId}</event>\n</task-notification>`
+    : origin === 'command-done'
+      ? `<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command "${turnId}" completed (exit code 0)</summary>\n</task-notification>`
+      : origin === 'agent-done'
+        ? `<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent "${turnId}" finished</summary>\n</task-notification>`
+        : `prompt ${turnId}`
+  const kind = origin === 'composer' ? 'composer' : 'task-notification'
+  await $.prompt.submit({ text, ...typed, origin: { kind } } as never)
   for (let index = 0; index < requests; index++) {
     for await (const _ of $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: index + 1, ...step })) {
       // no chunks
     }
+    if (index === 0 && job !== undefined) await $.tool.call(job as never)
     await rig.clock.advance(time.perRequest ?? 0)
   }
   await $.turn.complete({
@@ -692,21 +704,50 @@ test('the note log has no count limit: the oldest go only past 2 Mi characters o
 })
 
 if (shape.turnEndMin !== null) {
-  test('a wake-up turn (a task notification) with a short status reply is not checked at its end; its requests carry over', async ($, on) => {
+  test("a Monitor event's wake-up with a short reply is not checked at its end; its requests carry over", async ($, on) => {
     const rig = engine(on, 'NONE')
     await turn($, rig, 't1', N)
     expect(rig.calls.forks).toBe(1)
-    // A Monitor event: the reply is one status line.
-    await turn($, rig, 't2', N, { answer: '#3 at T=1: correct, 308 thinking tokens.' }, {}, {}, 'task-notification')
+    // The reply is one progress line.
+    await turn($, rig, 't2', N, { answer: '#3 at T=1: correct, 308 thinking tokens.' }, {}, {}, 'monitor-event')
     expect(rig.calls.forks).toBe(1)
     // The run is done: the wake-up that summarises it is checked, and t2's requests count toward it.
     const summary = `The eval is done. ${'T=2 passed 4 of 7. '.repeat(30)}`
-    await turn($, rig, 't3', 1, { answer: summary }, {}, {}, 'task-notification')
+    await turn($, rig, 't3', 1, { answer: summary }, {}, {}, 'monitor-event')
     expect(rig.calls.forks).toBe(2)
     expect(rig.calls.prompts[1]).toContain('The eval is done.')
     // A short reply to the person's own prompt is checked as before.
     await turn($, rig, 't4', N, { answer: 'Done.' })
     expect(rig.calls.forks).toBe(3)
+  })
+
+  test("a finished command's or subagent's wake-up that starts nothing new is checked, however short the reply", async ($, on) => {
+    const rig = engine(on, 'NONE')
+    await turn($, rig, 't1', N)
+    expect(rig.calls.forks).toBe(1)
+    const answer = 'The server stopped. It was a clean shutdown and exited with code 0.'
+    // A command run in the foreground starts nothing that will wake the session.
+    await turn($, rig, 't2', N, { answer }, {}, {}, 'command-done', { tool: 'Bash', command: 'tail log' })
+    expect(rig.calls.forks).toBe(2)
+    expect(rig.calls.prompts[1]).toContain('clean shutdown')
+    await turn($, rig, 't3', N, { answer: 'All 11 fixes verified.' }, {}, {}, 'agent-done')
+    expect(rig.calls.forks).toBe(3)
+  })
+
+  test("a finished job's wake-up that starts the next one is a step: a short reply isn't checked", async ($, on) => {
+    const rig = engine(on, 'NONE')
+    await turn($, rig, 't1', N)
+    expect(rig.calls.forks).toBe(1)
+    const next = { tool: 'Bash', command: 'bun bench.ts run2', run_in_background: true }
+    await turn($, rig, 't2', N, { answer: 'Run 2 is going, about 5 minutes.' }, {}, {}, 'command-done', next)
+    expect(rig.calls.forks).toBe(1)
+    const watch = { tool: 'Monitor', command: 'tail -f bench.log' }
+    // One request, so the steps' requests (N + 1) stay short of a mid-turn check.
+    await turn($, rig, 't3', 1, { answer: 'Watching the last run.' }, {}, {}, 'agent-done', watch)
+    expect(rig.calls.forks).toBe(1)
+    // The last run's wake-up starts nothing: checked, and the steps' requests count toward it.
+    await turn($, rig, 't4', 1, { answer: 'Run 3: 44.0 tok/s, the fastest.' }, {}, {}, 'command-done')
+    expect(rig.calls.forks).toBe(2)
   })
 }
 

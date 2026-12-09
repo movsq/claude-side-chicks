@@ -178,16 +178,39 @@ type Logged = {
   did?: string[]
 }
 
-// A turn something other than the person started (a background task done, a Monitor event, a trigger) whose final reply is
-// shorter than this is not checked at its end: a status line ("#3 at T=1: correct, 308 thinking tokens.") has nothing to doubt
-// or flag, and every check re-reads the whole conversation from the cache. A benchmark watched with a Monitor woke the owner's
-// session 42 times in one afternoon, are-you-sure checking at every end. Its requests stay counted, so the next turn end that
-// does check covers them. Measured there (69 wake-ups): status lines ran 26–405 characters, the summaries that end a run
-// 888–4,263.
+// A wake-up whose final reply is shorter than this is not checked at its end when it is one step of a series: a Monitor's
+// event or a schedule's or /loop's tick (they repeat by nature), or a turn that ends by starting the next background job (a
+// command run in the background, a background subagent, a Monitor), the way Claude chains one command per benchmark run. A
+// benchmark watched with a Monitor woke the owner's session 42 times in one afternoon, are-you-sure checking at every end, and
+// each check re-reads the whole conversation from the cache. Such replies are mostly progress ("#3 at T=1: correct, 308
+// thinking tokens.", "UD-IQ2_XS is running two speed mixes, about 5 minutes."), though some draw a conclusion; they stay in the
+// conversation and their requests stay counted, so the next check that runs reads them.
+// A finished command or subagent whose turn starts nothing new is checked however short its reply: the series ended, or it
+// was a one-off, and the reply tends to be its result ("a clean shutdown, exit code 0", "all 11 fixes verified"). Measured
+// 2026-12-09 over the owner's transcripts: 790 of 831 Monitor replies under 500 characters; of the short replies to finished
+// commands, 191 started the next job and 151 didn't; of 312 to finished subagents, 13 did. workerGate checked only 66 of those
+// 312 subagents' reports, and never the main agent's reply to them.
 const WAKE_REPLY_MIN = 500
-// The origins that wake a session: a background task's or Monitor's notification, a schedule or /loop. Not a peer's message or
-// the brief that starts a session another one launched (sdk): those are requests, checked as usual.
-const WAKE_KINDS = ['task-notification', 'scheduled-trigger']
+// A Monitor event's notification names itself in its summary. Should Claude Code reword it, Monitor wake-ups count as
+// finished jobs: checked unless they start another. A peer's message or the brief that starts a session another one launched
+// (sdk) is no wake-up: a request, checked as usual.
+const MONITOR_EVENT = /<summary>Monitor event:/
+
+type Wake = 'repeat' | 'done' | undefined
+
+function wakeOf(kind: string, text: string): Wake {
+  if (kind === 'scheduled-trigger') return 'repeat'
+  if (kind !== 'task-notification') return undefined
+  return MONITOR_EVENT.test(text) ? 'repeat' : 'done'
+}
+
+// A tool call that starts a background job, which will wake the session again when it ends or reports.
+function startsJob(e: { tool: string }): boolean {
+  if (e.tool === 'Monitor') return true
+  if (e.tool !== 'Bash' && e.tool !== 'Agent') return false
+  const flag = (e as { run_in_background?: unknown }).run_in_background
+  return flag === true || flag === 'true'
+}
 
 // A main-loop turn that ended: its reply (<last_reply>) and how many requests it ran.
 type TurnEnd = { turnId: string; answer: string; requests: number }
@@ -215,11 +238,11 @@ type State = {
   // The turn the main loop is in and how many requests it ran (turnEndMin).
   turnId: string | undefined
   turnRequests: number
-  // The origin kind of the latest prompt that started a turn of its own, and whether the turn the main loop is in is a wake-up
-  // (WAKE_KINDS), fixed at its first request. A wake-up's end checks only when its reply is long enough to say something
-  // (WAKE_REPLY_MIN).
-  lastOrigin: string | undefined
-  isWakeUp: boolean
+  // What woke the latest turn of its own (wakeOf), and what woke the turn the main loop is in, fixed at its first request; whether
+  // that turn started a background job (startsJob). A short reply ends a series step unchecked (WAKE_REPLY_MIN).
+  lastWake: Wake
+  wake: Wake
+  hasStartedJob: boolean
   // The main loop's model and effort, from its last request: decide whether the fork may ask for low effort.
   model: string | undefined
   hasNumericEffort: boolean
@@ -260,8 +283,9 @@ const fresh = (): State => ({
   lastCheckAt: undefined,
   turnId: undefined,
   turnRequests: 0,
-  lastOrigin: undefined,
-  isWakeUp: false,
+  lastWake: undefined,
+  wake: undefined,
+  hasStartedJob: false,
   model: undefined,
   hasNumericEffort: false,
   lowEffortMissed: false,
@@ -1118,7 +1142,7 @@ export function hooks(on: On, shape: Shape) {
   on('prompt.submit', async ($, e, next) => {
     try {
       // Delivered into a running turn (turnId set): that turn keeps what started it.
-      if (e.turnId === undefined) st.lastOrigin = e.origin.kind
+      if (e.turnId === undefined) st.lastWake = wakeOf(e.origin.kind, e.text)
       void remember(st, shape, $, e.origin.kind).catch(() => undefined)
       // Only the first prompt decides: an automated session (SDK run, schedule, background task) stays unchecked even when
       // another session later messages it.
@@ -1143,7 +1167,8 @@ export function hooks(on: On, shape: Shape) {
       st.turnId = e.turnId
       st.turnRequests = 0
       // No prompt seen (a reload mid-session): not a wake-up, checked as before.
-      st.isWakeUp = st.lastOrigin !== undefined && WAKE_KINDS.includes(st.lastOrigin)
+      st.wake = st.lastWake
+      st.hasStartedJob = false
     }
     st.turnRequests += 1
     st.model = e.model
@@ -1153,6 +1178,12 @@ export function hooks(on: On, shape: Shape) {
       void check(st, shape, $, 'step', e.turnId).catch(() => undefined)
     }
     return yield* next(e)
+  })
+
+  // Only watches: a main-loop call that starts a background job marks the turn as a step of a series (WAKE_REPLY_MIN).
+  on('tool.call', async (_, e, next) => {
+    if (e.agentId === undefined && startsJob(e)) st.hasStartedJob = true
+    return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -1170,8 +1201,9 @@ export function hooks(on: On, shape: Shape) {
     }
     if (!e.isAborted && e.reason !== 'refusal' && shape.turnEndMin !== null) {
       const requests = st.turnId === e.turnId ? st.turnRequests : 0
-      const isWakeUp = st.turnId === e.turnId && st.isWakeUp
-      if (!isWakeUp || e.answer.trim().length >= WAKE_REPLY_MIN) {
+      const wake = st.turnId === e.turnId ? st.wake : undefined
+      const isStep = wake === 'repeat' || (wake === 'done' && st.hasStartedJob)
+      if (!isStep || e.answer.trim().length >= WAKE_REPLY_MIN) {
         void closeTurn(st, shape, $, { turnId: e.turnId, answer: e.answer, requests }).catch(() => undefined)
       }
     }
