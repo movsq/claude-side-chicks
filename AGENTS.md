@@ -131,7 +131,11 @@ surfaces, prompt box) through `claude-code/testing`.
 - A real survey (`AbovePrompt`'s `hasSurvey`) takes the whole row, the built-in's way. Neither question UI sets it, so that
   branch has never been seen to run; a variant that kept the note's text under a survey was written and reverted untested.
 - Every note a fork writes goes to `$.store` (`notes`, last 100) with its outcome, `duplicate` and `stale` ones included: a note
-  is never lost because the band didn't show it. `/<mod> notes` prints the last 10, newest first.
+  is never lost because the band didn't show it. `/<mod> notes` prints this session's last 10, newest first; `/<mod> notes all`
+  every session's, each line naming its session. `$.store` is one file that every session shares, so each entry records
+  `session` (`id`, and `title` when found). The title is in no API: `titleOf` takes the transcript's last `custom-title` row,
+  else `agent-name`, from its last MiB (`$.session.info().transcriptPath`). Entries logged before that have no `session` and
+  show under `all` only.
 - Each button the person presses is written onto that note's entry (`did`, in order: the explainer's label, the understood
   label, `Back`, the action's label, `Dismiss` or `Close`), so the log says what became of a note, not only whether it reached the
   band. The band's note carries `loggedAt` to find its entry. `logNote` and `mark` rewrite the whole list, so both go through

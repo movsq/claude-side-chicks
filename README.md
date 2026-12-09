@@ -40,7 +40,8 @@ notes; this mod brings the same idea to the desktop app.
   opening its details, resets that. Typing past a note doesn't count as ignoring it.
 - It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
 - Every note a check writes is logged, including ones the band never showed: a repeat of an earlier topic, or one that
-  arrived while two notes were already waiting. The log keeps the last 100, and `/<mod> notes` lists the last 10. Each entry also
+  arrived while two notes were already waiting. The log keeps the last 100 across all sessions, and `/<mod> notes` lists the
+  last 10 from the current session (`/<mod> notes all`: from every session, each with its session's title). Each entry also
   records the buttons you pressed on it, in order, for example `pressed Show more → Discuss in chat`.
 
 ### Not the built-in's timing
@@ -108,7 +109,7 @@ Each mod adds a slash command named after it. With no argument it prints its sta
 ```
 
 ```
-On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. 0 notes kept. /you-should-know off | on (this session) | sample | notes
+On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. 0 notes kept (0 from this session). /you-should-know off | on (this session) | sample | notes [all]
 ```
 
 | Command | Effect |
@@ -116,7 +117,8 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
 | `/<mod> sample` | Shows the mod's sample note so you can see the look. It costs nothing, and its buttons change nothing: **I know this** on a sample remembers no topic. Run it twice to get two notes and see the `1/2` counter and **Next note**. |
-| `/<mod> notes` | Lists the last 10 notes it wrote, newest first, with the reason for any it never showed and the buttons you pressed on each. |
+| `/<mod> notes` | Lists the last 10 notes it wrote in this session, newest first, with the reason for any it never showed and the buttons you pressed on each. |
+| `/<mod> notes all` | The same across every session, each note with the title of the session that wrote it. |
 
 When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the
 buttons. you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or
@@ -146,7 +148,7 @@ draws no box at all, so keep it to the recap.
 ```
 
 Either way the note stays in the band until you press one of its buttons, and the log keeps the last 100 notes the
-mod wrote, shown or not (`/<mod> notes` lists the last 10).
+mod wrote, shown or not (`/<mod> notes` lists this session's last 10, `/<mod> notes all` every session's).
 
 ## Make your own
 

@@ -30,6 +30,10 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
     meanwhile: undefined as (() => Promise<unknown>) | undefined,
     // Holds every store read until it resolves: lets two button presses overlap in the store.
     gate: undefined as Promise<unknown> | undefined,
+    // The session the engine runs in: its id and its transcript's text (ASCII, so its length is its size in bytes).
+    session: { id: 'aaaaaaaa-0000', transcript: '' },
+    // Each range of the transcript the engine read.
+    reads: [] as { offset?: number; length?: number }[],
   }
   const store = new Map<string, unknown>()
   on('prompt.submit', (_, e) => ({ text: e.text }) as never)
@@ -52,6 +56,14 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
   on('store.set', (_, e) => {
     store.set(e.key, e.value)
     return { value: undefined } as never
+  })
+  on('session.id', () => ({ value: calls.session.id }) as never)
+  on('session.info', () => ({ value: { transcriptPath: `/transcripts/${calls.session.id}.jsonl` } }) as never)
+  on('fs.stat', () => ({ value: { kind: 'file', size: calls.session.transcript.length, mtimeMs: 0, isLink: false } }) as never)
+  on('fs.read', (_, e) => {
+    calls.reads.push({ offset: e.offset, length: e.length })
+    const start = e.offset ?? 0
+    return { value: calls.session.transcript.slice(start, e.length === undefined ? undefined : start + e.length) } as never
   })
   on('prompt.read', () => ({ value: { text: '', cursor: 0 } }) as never)
   on('prompt.fill', (_, e) => {
@@ -455,7 +467,7 @@ test('every note a fork writes is logged, shown or not, and /<name> notes reads 
   expect(kept.every(e => e.note.topic === 'Effort lowered' && e.note.note === 'We set effort to medium.')).toBe(true)
 
   const text = (await $.command.run(cmd('notes'))).text ?? ''
-  expect(text).toContain('2 of 2 notes kept')
+  expect(text).toContain('2 of 2 notes from this session')
   // Local time, not UTC.
   const d = new Date((rig.store.get('notes') as { at: number }[])[0]?.at ?? 0)
   const two = (n: number) => String(n).padStart(2, '0')
@@ -465,6 +477,62 @@ test('every note a fork writes is logged, shown or not, and /<name> notes reads 
   expect(text).toContain('never shown (duplicate)')
   expect(text).toContain(shape.effort === 'low' ? '· low effort' : "· session's effort")
   expect((await $.command.run(cmd(''))).text).toContain('2 notes kept')
+})
+
+// A transcript row naming the session, as Claude Code appends them.
+const titleRow = (key: 'customTitle' | 'agentName', title: string) =>
+  `${JSON.stringify({ type: key === 'customTitle' ? 'custom-title' : 'agent-name', [key]: title, sessionId: 'x' })}\n`
+
+test("/<name> notes shows this session's notes; notes all shows every session's, each saying which", async ($, on) => {
+  const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
+  // The last custom-title row names the session, over any agent-name row; quotes in it survive.
+  rig.calls.session = {
+    id: 'aaaaaaaa-1111',
+    transcript: titleRow('customTitle', 'Old name') + titleRow('customTitle', 'Fix "the" build') + titleRow('agentName', 'Agent'),
+  }
+  await turn($, rig, 't1', N)
+  // A custom-title row further back than the engine reads: the agent-name row near the end names it instead.
+  rig.calls.session = {
+    id: 'bbbbbbbb-2222',
+    transcript: titleRow('customTitle', 'Too far back') + 'x'.repeat(1 << 20) + titleRow('agentName', 'Other work'),
+  }
+  await turn($, rig, 't2', N)
+  // No title anywhere: the id alone.
+  rig.calls.session = { id: 'cccccccc-3333', transcript: '{"type":"user"}\n' }
+  await turn($, rig, 't3', N)
+  // Only the transcript's end was read, never the whole of a long one.
+  expect(rig.calls.reads.every(r => (r.length ?? Infinity) <= 1 << 20)).toBe(true)
+  const sessions = (rig.store.get('notes') as { session?: unknown }[]).map(e => e.session)
+  expect(sessions).toEqual([
+    { id: 'aaaaaaaa-1111', title: 'Fix "the" build' },
+    { id: 'bbbbbbbb-2222', title: 'Other work' },
+    { id: 'cccccccc-3333' },
+  ])
+  // A note logged before sessions were recorded.
+  const old = { at: 0, outcome: 'shown', note: { tag: TAG, topic: 'Old one', note: 'From before.' } }
+  rig.store.set('notes', [old, ...(rig.store.get('notes') as unknown[])])
+
+  rig.calls.session = { ...rig.calls.session, id: 'bbbbbbbb-2222' }
+  const mine = (await $.command.run(cmd('notes'))).text ?? ''
+  expect(mine).toContain('1 of 1 notes from this session')
+  expect(mine).toContain('4 kept across sessions: /' + shape.name + ' notes all')
+  expect(mine).not.toContain('Old one')
+  expect(mine).not.toContain(' · in "')
+
+  const all = (await $.command.run(cmd('notes all'))).text ?? ''
+  expect(all).toContain('4 of 4 notes kept across sessions')
+  expect(all).toContain(' · in "Fix "the" build" · Effort lowered')
+  expect(all).toContain(' · this session · Effort lowered')
+  expect(all).toContain(' · session cccccccc · Effort lowered')
+  expect(all).toMatch(/:\d\d · Old one\n {2}From before\./)
+  expect(all).not.toContain('Other work')
+  // Arguments are read case-blind, like the others.
+  expect((await $.command.run(cmd('NOTES ALL'))).text).toBe(all)
+
+  rig.calls.session = { ...rig.calls.session, id: 'dddddddd-4444' }
+  expect((await $.command.run(cmd('notes'))).text).toContain('No notes in this session yet. 4 kept from other sessions')
+  expect((await $.command.run(cmd(''))).text).toContain('4 notes kept (0 from this session)')
 })
 
 test('a survey holding the band hides the note, which is still there once it goes', async ($, on) => {

@@ -115,7 +115,16 @@ type Pinned = { note: Note; isExpanded: boolean; isSample: boolean; loggedAt?: n
 
 // A note a fork wrote: when, whether it reached the band ('shown', or why not), and the buttons pressed on it, in order.
 // `effort`: the effort of the check that wrote it, as in `checks` (which keeps fewer entries); none on notes logged before.
-type Logged = { at: number; outcome: Check['outcome']; note: Note; effort?: Check['effort']; did?: string[] }
+// `session`: the session it was written in (sessionOf), so /<name> notes can show this session's alone; none on notes logged
+// before, or where the session's id couldn't be read.
+type Logged = {
+  at: number
+  outcome: Check['outcome']
+  note: Note
+  effort?: Check['effort']
+  session?: { id: string; title?: string }
+  did?: string[]
+}
 
 // A main-loop turn that ended: its reply (<last_reply>) and how many requests it ran.
 type TurnEnd = { turnId: string; answer: string; requests: number }
@@ -291,13 +300,50 @@ function inQueue<T>(queue: Queue, write: () => Promise<T>): Promise<T> {
 }
 
 // Kept apart from the checks so the notes outlive them: a note dropped as duplicate or stale is still a note the fork wrote,
-// and /<name> notes is the only way back to one the band no longer shows.
+// and /<name> notes is the only way back to one the band no longer shows. The session is looked up inside the queue: a press
+// on the note (mark) queued behind it then finds the entry written.
 async function logNote($: EngineInterface, entry: Logged) {
   await inQueue(notesQueue, async () => {
+    const session = await sessionOf($)
     const raw = await $.store.get('notes').catch(() => undefined)
     const list = Array.isArray(raw) ? raw : []
-    await $.store.set('notes', [...list, entry].slice(-NOTES_KEPT))
+    await $.store.set('notes', [...list, session === undefined ? entry : { ...entry, session }].slice(-NOTES_KEPT))
   })
+}
+
+// How much of the transcript's end titleOf reads. The title rows are appended again and again as the session goes on: in the
+// owner's largest transcripts (37–112 MB) the last one sat 2–26 KB from the end.
+const TITLE_TAIL = 1 << 20
+const TITLE_MAX = 80
+
+// The session's id and title, read each time a note is logged (the title can change: the desktop app names a session after
+// its first prompt, /rename renames it). Undefined when the id can't be read: the note is then logged without a session.
+async function sessionOf($: EngineInterface): Promise<Logged['session']> {
+  const id = await $.session.id().catch(() => undefined)
+  if (id === undefined || id === '') return undefined
+  const title = await titleOf($)
+  return title === undefined ? { id } : { id, title }
+}
+
+// The session's title is in no API, only in its transcript: the last `custom-title` row (the desktop app's name for the
+// session, or /rename's), else the last `agent-name` row. Undefined when the transcript has neither near its end, or can't
+// be read.
+async function titleOf($: EngineInterface): Promise<string | undefined> {
+  try {
+    const { transcriptPath } = await $.session.info()
+    if (transcriptPath === '') return undefined
+    const { size } = await $.fs.stat(transcriptPath)
+    const offset = Math.max(0, size - TITLE_TAIL)
+    const tail = await $.fs.read(transcriptPath, { as: 'text', offset, length: size - offset })
+    // The value as a JSON string literal, escapes and all; JSON.parse below reads it.
+    const last = (row: RegExp) => [...tail.matchAll(row)].at(-1)?.[1]
+    const raw = last(/"customTitle":("(?:[^"\\]|\\.)*")/g) ?? last(/"agentName":("(?:[^"\\]|\\.)*")/g)
+    if (raw === undefined) return undefined
+    const title = String(JSON.parse(raw)).replace(/\s+/g, ' ').trim()
+    return title === '' ? undefined : title.length > TITLE_MAX ? `${title.slice(0, TITLE_MAX - 1)}…` : title
+  } catch {
+    return undefined
+  }
 }
 
 // The button the person pressed, written onto the entry that note was logged under: /<name> notes then says what became of
@@ -540,27 +586,47 @@ async function act(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) 
   await mark($, pinned.loggedAt, shape.action.label)
 }
 
-// /<name> notes: the notes themselves, newest first — including the ones the band never showed.
-async function listNotes(shape: Shape, $: EngineInterface) {
+// /<name> notes: the notes themselves, newest first — including the ones the band never showed. This session's alone; with
+// `all`, every session's (notes logged before sessions were recorded too), each line saying which session wrote it.
+async function listNotes(shape: Shape, $: EngineInterface, isAll: boolean) {
   const kept = await readLog($)
   if (kept.length === 0) return `No notes yet. Every note a fork writes is kept, shown or not; the last ${NOTES_KEPT} stay.`
+  const here = await $.session.id().catch(() => undefined)
+  const mine = kept.filter(e => e.session?.id === here)
+  const list = isAll ? kept : mine
+  if (list.length === 0) {
+    return `No notes in this session yet. ${kept.length} kept from other sessions: /${shape.name} notes all.`
+  }
   // The person's own clock: toISOString would print UTC.
   const two = (n: number) => String(n).padStart(2, '0')
   const when = (at: number) => {
     const d = new Date(at)
     return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
   }
-  const lines = kept.slice(-NOTES_SHOWN).reverse().map(e => {
+  const where = (e: Logged) => {
+    if (!isAll || e.session === undefined) return ''
+    if (e.session.id === here) return ' · this session'
+    return e.session.title === undefined ? ` · session ${e.session.id.slice(0, 8)}` : ` · in "${e.session.title}"`
+  }
+  const lines = list.slice(-NOTES_SHOWN).reverse().map(e => {
     const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
     const more = e.note.explain === undefined ? '' : ' · came with details'
     const did = e.did === undefined || e.did.length === 0 ? '' : ` · pressed ${e.did.join(' → ')}`
     const effort = e.effort === undefined ? '' : e.effort === 'low' ? ' · low effort' : " · session's effort"
-    return `- ${when(e.at)} · ${e.note.topic}${why}${effort}${more}${did}\n  ${e.note.note}`
+    return `- ${when(e.at)}${where(e)} · ${e.note.topic}${why}${effort}${more}${did}\n  ${e.note.note}`
   })
-  return [
-    `${Math.min(NOTES_SHOWN, kept.length)} of ${kept.length} notes kept, newest first (/${shape.name} keeps ${NOTES_KEPT}):`,
-    ...lines,
-  ].join('\n')
+  const shown = Math.min(NOTES_SHOWN, list.length)
+  const head = isAll
+    ? `${shown} of ${kept.length} notes kept across sessions, newest first (/${shape.name} keeps ${NOTES_KEPT}):`
+    : `${shown} of ${mine.length} notes from this session, newest first (${kept.length} kept across sessions: /${shape.name} notes all):`
+  return [head, ...lines].join('\n')
+}
+
+// For the status line: "5 notes kept (2 from this session)".
+async function noteCount($: EngineInterface) {
+  const kept = await readLog($)
+  const here = await $.session.id().catch(() => undefined)
+  return `${kept.length} notes kept (${kept.filter(e => e.session?.id === here).length} from this session)`
 }
 
 async function status(st: State, shape: Shape, $: EngineInterface) {
@@ -578,7 +644,7 @@ async function status(st: State, shape: Shape, $: EngineInterface) {
     `${checks.filter(c => c.outcome === 'skipped').length} skipped by the backoff. Tokens over ${forks.length} forks:`,
     `${k(sum('cacheRead'))} cache read, ${k(sum('cacheWrite'))} cache write, ${sum('input')} uncached in, ${sum('output')} out.`,
     low + session === 0 ? '' : `Effort: ${low} low, ${session} at the session's.`,
-    `${(await readLog($)).length} notes kept. /${shape.name} off | on (this session) | sample | notes`,
+    `${await noteCount($)}. /${shape.name} off | on (this session) | sample | notes [all]`,
   ].filter(part => part !== '').join(' ')
 }
 
@@ -591,8 +657,8 @@ export function hooks(on: On, shape: Shape) {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: shape.name,
-      description: `${shape.about}: off/on (this session), sample, notes, or status with no argument`,
-      argumentHint: '[on|off|sample|notes]',
+      description: `${shape.about}: off/on (this session), sample, notes (this session's; all: every session's), or status with no argument`,
+      argumentHint: '[on|off|sample|notes [all]]',
       // Runs while a turn is in flight instead of queueing behind it: every answer reads or sets this mod's own state only.
       immediate: true,
     })
@@ -625,7 +691,8 @@ export function hooks(on: On, shape: Shape) {
           : 'Sample note shown above the prompt. Run it again for a second one, to see the counter and Next note.',
       }
     }
-    if (arg === 'notes') return { text: await listNotes(shape, $) }
+    const [verb, more] = arg.split(/\s+/)
+    if (verb === 'notes') return { text: await listNotes(shape, $, more === 'all') }
     return { text: await status(st, shape, $) }
   })
 
