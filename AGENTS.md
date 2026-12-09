@@ -87,13 +87,33 @@ surfaces, prompt box) through `claude-code/testing`.
 
 - `/<mod>` is registered `immediate`: typed mid-turn it runs at once instead of queueing behind the turn. Every answer it gives
   reads or sets the mod's own state only, so nothing in it may depend on where the turn is.
-- No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
-- A wake-up (a turn whose prompt came from anything but `composer` / `bridge`: a task notification, a Monitor event, a trigger)
-  isn't checked at its end when its reply is under `WAKE_REPLY_MIN` (500) characters; its requests carry over. A benchmark
+- No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing,
+  unless the shape watches started sessions (below).
+- A wake-up (a turn started by a `task-notification` or `scheduled-trigger` prompt: a background task or Monitor event, a
+  schedule, /loop; `WAKE_KINDS`) isn't checked at its end when its reply is under `WAKE_REPLY_MIN` (500) characters; its
+  requests carry over. A peer's message or a started session's `sdk` brief is a request, checked as usual. A benchmark
   watched with a Monitor woke the owner's dotware session 42 times (69 wake-ups in all), and are-you-sure (`turnEndMin` 1)
-  forked at every one. Status lines there ran 26–405 characters, run summaries 888–4,263. The origin is taken at the turn's
-  first request (`isWakeUp`), so a notification queued during a typed turn doesn't relabel it.
+  forked at every one. Status lines there ran 26–405 characters, run summaries 888–4,263. Only a prompt that starts its own
+  turn (no `turnId`) sets the origin, read at the turn's first request (`isWakeUp`).
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
+- Across sessions (ported from a fork of this repo; are-you-sure only, all off in you-should-know and the template). A shape
+  with all four fields off asks the desktop app nothing and behaves as before.
+  - **Started sessions** (`spawnedOrigins` non-empty): a session nobody typed in is checked when the desktop app records
+    another session as its parent (`get_session` `self` through `$.tool.call`: `parentSessionId`, not `detached`; the app
+    sends a started session's brief as `sdk`), or its *first* prompt's origin is in `spawnedOrigins` and it is drawn on a
+    person-facing surface (a started session nobody opened is drawn nowhere, so the parent record alone is enough). An
+    automated session (`sdk` with no parent, `scheduled-trigger`, `task-notification`) stays unchecked even when a peer
+    messages it later, and so does any session whose chain of parents reaches a scheduled task's run (`scheduledTaskId`).
+  - **Relay** (`relay`): `$.store` `active` names the session the person last typed in. A note shown elsewhere goes to
+    `inbox`, addressed (`to`) to the parent session when there is one, else to whoever is active. A session takes the notes
+    addressed to it (turn ends and a 15 s poll), and the unaddressed ones while active, and shows them marked with their
+    project; their action names the source session. Taken notes queue behind the band and move in as `BAND_MAX` leaves room
+    (`fill`); they carry the source's `loggedAt`, so buttons pressed on them mark the source's log entry (`$.store` is shared).
+  - **Notification** (`notifyAfterMs`): a note shown while the person is active elsewhere raises `$.ui.notify`, held that
+    long with `untilBack`.
+  - **Subagent reports** (`workerGate`): a subagent's final report that matches is checked (trigger `worker`) with the report
+    and its last 12 steps in the prompt. It stands outside the rhythm (no gap, no count, `lastCheckAt` untouched) and at most
+    two run per main turn (`WORKER_CHECKS_PER_TURN`), since each forks the whole main conversation.
 - Requests since the last check carry over between turns. `minGapMinutes` null: at most one check per turn. Else any number
   per turn, in wall-clock minutes (`$.clock.now()`). Mid-turn: `everyRequests`
   since the last check and `minGapMinutes` since it started; one that's too soon leaves the count alone, so the next request or

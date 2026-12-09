@@ -12,6 +12,15 @@ const NOTE = JSON.stringify({ tag: TAG, topic: 'Effort lowered', note: 'We set e
 const EXPLAIN = '**Effort is now medium**\n\n- Replies come faster.'
 const NOTE_X = JSON.stringify({ tag: TAG, topic: 'Effort lowered', note: 'We set effort to medium.', explain: EXPLAIN })
 const USAGE = { input_tokens: 16, output_tokens: 108, cache_read_input_tokens: 166_766, cache_creation_input_tokens: 283 }
+// Sessions across the shared store: this one, another, the desktop app's id for this one and for the session that started it.
+const ME = 'session-me'
+const OTHER = 'session-other'
+const LOCAL_ME = 'local_me-1'
+const PARENT = 'local_parent-1'
+// A subagent's last rows, as session.messages hands them over: its report claims what these steps don't show.
+const WORKER_ROWS_SEEN = [
+  { role: 'assistant', text: 'Deploying.', toolUses: [{ tool: 'Bash', input: { command: 'deploy.sh' }, text: 'exit 1: rsync failed' }] },
+]
 
 // Requests in a turn that make one check: at turn end when the shape checks there, else mid-turn. (A turn that has a mid-turn
 // check is closed by a second one at its end, when the shape has both and a gap: turn end comes first so a turn checks once.)
@@ -23,15 +32,19 @@ const SURFACE = SURFACES[0] ?? 'desktop'
 const GAP = (shape.minGapMinutes ?? 0) * 60_000
 
 // Stands in for the engine: prompts, requests and turns pass through, the fork answers `reply`, the store is a Map.
-const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
+// `parent`: the desktop app records this session as started by that one; `parentRecord` is what it says about that session.
+const engine = (on: On, reply: string, surfaces: string[] = [SURFACE], parent?: string, parentRecord: object = { sessionId: PARENT }) => {
   const calls = {
     forks: 0, prompts: [] as string[], efforts: [] as (string | undefined)[], filled: [] as string[], usage: USAGE, reply,
+    notified: [] as { text: string; delayMs?: number; untilBack?: boolean }[],
+    // How often the desktop app was asked for a session's record.
+    asked: 0,
     // Runs while the fork is out, before it answers: what the person does in the meantime.
     meanwhile: undefined as (() => Promise<unknown>) | undefined,
     // Holds every store read until it resolves: lets two button presses overlap in the store.
     gate: undefined as Promise<unknown> | undefined,
     // The session the engine runs in: its id and its transcript's text (ASCII, so its length is its size in bytes).
-    session: { id: 'aaaaaaaa-0000', transcript: '' },
+    session: { id: ME, transcript: '' },
     // Each range of the transcript the engine read.
     reads: [] as { offset?: number; length?: number }[],
   }
@@ -64,6 +77,20 @@ const engine = (on: On, reply: string, surfaces: string[] = [SURFACE]) => {
     calls.reads.push({ offset: e.offset, length: e.length })
     const start = e.offset ?? 0
     return { value: calls.session.transcript.slice(start, e.length === undefined ? undefined : start + e.length) } as never
+  })
+  on('tool.call', { tool: 'mcp__ccd_session_mgmt__get_session' }, (_, e) => {
+    calls.asked += 1
+    const asked = (e as unknown as { session_id: string }).session_id
+    const record = asked === 'self'
+      ? { sessionId: LOCAL_ME, ...(parent === undefined ? {} : { parentSessionId: parent, detached: false }) }
+      : parentRecord
+    return { result: { content: [{ type: 'text', text: JSON.stringify(record) }] } } as never
+  })
+  on('session.root', () => ({ value: '/Users/me/code/web-x' }) as never)
+  on('session.messages', () => ({ value: WORKER_ROWS_SEEN }) as never)
+  on('ui.notify', (_, e) => {
+    calls.notified.push({ text: e.text, delayMs: e.delayMs, untilBack: e.untilBack })
+    return { value: { isSent: true, channel: 'client' } } as never
   })
   on('prompt.read', () => ({ value: { text: '', cursor: 0 } }) as never)
   on('prompt.fill', (_, e) => {
@@ -399,7 +426,7 @@ test('aborted turns and subagent requests are not checked or counted', async ($,
     await rig.clock.advance(0)
   }
   await $.turn.complete({
-    answer: 'done', durationMs: 10, isAborted: false, turnId: 'sub', reason: 'answer', agentId: 'a1',
+    answer: 'A list of the files.', durationMs: 10, isAborted: false, turnId: 'sub', reason: 'answer', agentId: 'a1',
   } as TurnCompleteInput)
   await rig.clock.advance(0)
   expect(rig.calls.forks).toBe(0)
@@ -1021,5 +1048,236 @@ if (shape.knownLabel !== null) {
     const ui = await band($, SURFACE)
     expect(await ui.find({ key: 'known' })).toBe(undefined)
     await ui.unmount()
+  })
+}
+
+
+// A prompt nobody typed, then a turn of `requests` model requests.
+async function untypedTurn($: Engine, rig: Rig, turnId: string, kind: string, requests: number) {
+  await $.prompt.submit({ text: `from ${kind}`, wait: false, origin: { kind } } as never)
+  for (let index = 0; index < requests; index++) {
+    for await (const _ of $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: index + 1 })) {
+      // no chunks
+    }
+    await rig.clock.advance(0)
+  }
+  await $.turn.complete({
+    answer: `final answer ${turnId}`, durationMs: 10, isAborted: false, turnId, reason: 'answer',
+  } as TurnCompleteInput)
+  await rig.clock.advance(0)
+}
+
+for (const first of ['sdk', 'scheduled-trigger', 'task-notification']) {
+  test(`an automated session (${first}) is never checked, even after another session messages it`, async ($, on) => {
+    const rig = engine(on, NOTE)
+    await untypedTurn($, rig, 't1', first, 2 * N + 1)
+    await untypedTurn($, rig, 't2', 'peer', 2 * N + 1)
+    await $.turn.complete({
+      answer: 'Deployed and verified, done.', durationMs: 10, isAborted: false, turnId: 'w', reason: 'answer', agentId: 'w1',
+    } as TurnCompleteInput)
+    await rig.clock.advance(0)
+    expect(rig.calls.forks).toBe(0)
+  })
+}
+
+// Started sessions are the shape's choice (spawnedOrigins non-empty).
+const watches = shape.spawnedOrigins.length > 0
+
+for (const kind of shape.spawnedOrigins) {
+  test(`a session started by another one (${kind}) is checked although nobody typed, but not when headless`, async ($, on) => {
+    const rig = engine(on, 'NONE')
+    await untypedTurn($, rig, 't1', kind, N)
+    expect(rig.calls.forks).toBe(1)
+  })
+
+  test(`a headless session started by ${kind} is not checked`, async ($, on) => {
+    const rig = engine(on, 'NONE', [])
+    await untypedTurn($, rig, 't1', kind, 2 * N + 1)
+    expect(rig.calls.forks).toBe(0)
+  })
+}
+
+// Typed here, then the person typed in another session, then this session's turn runs on.
+async function leftBehind($: Engine, rig: Rig) {
+  await $.prompt.submit({ text: 'go', ...typed })
+  await rig.clock.advance(0)
+  rig.store.set('active', { sessionId: OTHER, at: 1 })
+  for (let index = 0; index < N; index++) {
+    for await (const _ of $.turn.step({ turnId: 't1', index, model: 'claude-opus-5-5', messageCount: index + 1 })) {
+      // no chunks
+    }
+    await rig.clock.advance(0)
+  }
+  await $.turn.complete({
+    answer: 'final answer', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer',
+  } as TurnCompleteInput)
+  await rig.clock.advance(0)
+}
+
+if (shape.relay) {
+  test('a note found while the person types elsewhere goes to the inbox, and stays here too', async ($, on) => {
+    const rig = engine(on, NOTE)
+    await leftBehind($, rig)
+    expect(await hasNote($)).toBe(true)
+    expect(rig.store.get('inbox')).toEqual([
+      expect.objectContaining({ from: ME, place: 'web-x', note: expect.objectContaining({ note: 'We set effort to medium.' }) }),
+    ])
+  })
+
+  test('the session the person types in shows relayed notes, marked, and the action names where they came from', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    const relayed = { tag: TAG, topic: 'Deploy unchecked', note: 'Relayed claim.' }
+    rig.store.set('inbox', [
+      { from: OTHER, place: 'api-server', at: Date.now(), note: relayed },
+      { from: ME, place: 'web-x', at: Date.now(), note: { tag: TAG, topic: 'own', note: 'My own note.' } },
+    ])
+    await $.prompt.submit({ text: 'hi', ...typed })
+    await rig.clock.advance(0)
+    expect(rig.store.get('inbox')).toEqual([])
+    const ui = await band($, SURFACE)
+    const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+    expect(text).toContain('Relayed claim.')
+    expect(text).toContain('api-server')
+    expect(text).not.toContain('My own note.')
+    if ((await ui.find({ key: 'act' })) === undefined) await ui.press({ key: 'learn' })
+    if ((await ui.find({ key: 'act' })) !== undefined) {
+      await ui.press({ key: 'act' })
+      expect(rig.calls.filled[0]).toContain(`From another Claude session (project api-server, session ${OTHER})`)
+    }
+    await ui.unmount()
+  })
+}
+
+if (shape.relay) {
+  test('relayed notes beyond the band wait and move in as a button makes room', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    const at = Date.now()
+    rig.store.set('inbox', [1, 2, 3].map(i => ({ from: OTHER, place: 'p', at, note: { tag: TAG, topic: `t${i}`, note: `Relayed ${i}.` } })))
+    await $.prompt.submit({ text: 'hi', ...typed })
+    await rig.clock.advance(0)
+    const ui = await band($, SURFACE)
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('1/2')
+    await ui.press({ key: 'dismiss' })
+    await ui.press({ key: 'next' })
+    expect((await ui.find({ type: 'Box' }))?.text).toContain('Relayed 3.')
+    await ui.unmount()
+  })
+}
+
+if (shape.notifyAfterMs !== null) {
+  const after = shape.notifyAfterMs
+  test('a note found while the person types elsewhere raises a notification that waits and is dropped on return', async ($, on) => {
+    const rig = engine(on, NOTE)
+    await leftBehind($, rig)
+    expect(rig.calls.notified).toEqual([{ text: 'We set effort to medium.', delayMs: after, untilBack: true }])
+  })
+
+  test('no notification for a note in the session the person types in', async ($, on) => {
+    const rig = engine(on, NOTE)
+    await turn($, rig, 't1', N)
+    expect(await hasNote($)).toBe(true)
+    expect(rig.calls.notified).toEqual([])
+  })
+}
+
+if (shape.workerGate !== null) {
+  test("a subagent's report that claims it is done is checked against the subagent's own last steps", async ($, on) => {
+    const rig = engine(on, 'NONE')
+    await $.prompt.submit({ text: 'build it', ...typed })
+    await rig.clock.advance(0)
+    await $.turn.complete({
+      answer: 'Deployed and verified, done.', durationMs: 10, isAborted: false, turnId: 'w', reason: 'answer', agentId: 'w1',
+    } as TurnCompleteInput)
+    await rig.clock.advance(0)
+    expect(rig.calls.forks).toBe(1)
+    expect(rig.calls.prompts[0]).toContain('<subagent_report>\nDeployed and verified, done.\n</subagent_report>')
+    expect(rig.calls.prompts[0]).toContain('exit 1: rsync failed')
+    expect((rig.store.get('checks') as { trigger: string }[]).map(c => c.trigger)).toEqual(['worker'])
+  })
+}
+
+if (watches) {
+  test('a desktop session another one started is checked whatever its first origin; without a parent an sdk run is not', async ($, on) => {
+    const rig = engine(on, 'NONE', [SURFACE], PARENT)
+    await untypedTurn($, rig, 't1', 'sdk', N)
+    expect(rig.calls.forks).toBe(1)
+  })
+
+  test('a started session nobody opened (drawn nowhere) is still checked', async ($, on) => {
+    const rig = engine(on, 'NONE', [], PARENT)
+    await untypedTurn($, rig, 't1', 'sdk', N)
+    expect(rig.calls.forks).toBe(1)
+  })
+} else {
+  test('a shape without spawnedOrigins leaves a session another one started alone, and asks the app nothing', async ($, on) => {
+    const rig = engine(on, NOTE, [SURFACE], PARENT)
+    await untypedTurn($, rig, 't1', 'sdk', 2 * N + 1)
+    await untypedTurn($, rig, 't2', 'peer', 2 * N + 1)
+    await $.prompt.submit({ text: 'now typed', ...typed })
+    await rig.clock.advance(0)
+    expect(rig.calls.forks).toBe(0)
+    if (!shape.relay) expect(rig.calls.asked).toBe(0)
+  })
+}
+
+test('a session started from a scheduled task\'s run, however deep, is not checked', async ($, on) => {
+  const rig = engine(on, NOTE, [SURFACE], PARENT, { sessionId: PARENT, scheduledTaskId: 'nightly' })
+  await untypedTurn($, rig, 't1', 'sdk', 2 * N + 1)
+  await $.turn.complete({
+    answer: 'Deployed and verified, done.', durationMs: 10, isAborted: false, turnId: 'w', reason: 'answer', agentId: 'w1',
+  } as TurnCompleteInput)
+  await rig.clock.advance(0)
+  expect(rig.calls.forks).toBe(0)
+  expect(rig.store.get('inbox') ?? []).toEqual([])
+})
+
+test('a started session that was moved to top level is not checked', async ($, on) => {
+  const rig = engine(on, 'NONE')
+  on('tool.call', { tool: 'mcp__ccd_session_mgmt__get_session' }, () => ({
+    result: JSON.stringify({ sessionId: LOCAL_ME, parentSessionId: PARENT, detached: true }),
+  }) as never)
+  await untypedTurn($, rig, 't1', 'sdk', 2 * N + 1)
+  expect(rig.calls.forks).toBe(0)
+})
+
+if (shape.relay) {
+  test('a note in a started session goes to the session that started it', async ($, on) => {
+    const rig = engine(on, NOTE, [SURFACE], PARENT)
+    await untypedTurn($, rig, 't1', 'sdk', N)
+    expect(rig.store.get('inbox')).toEqual([expect.objectContaining({ from: ME, to: PARENT })])
+  })
+
+  test('a session takes the notes addressed to it even when the person types elsewhere, and leaves the rest', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    const other = { from: OTHER, place: 'b', at: Date.now(), note: { tag: TAG, topic: 'b', note: 'For someone else.' }, to: 'local_x' }
+    rig.store.set('active', { sessionId: OTHER, at: 1 })
+    rig.store.set('inbox', [
+      { from: OTHER, place: 'docs-site', at: Date.now(), note: { tag: TAG, topic: 'a', note: 'For me.' }, to: LOCAL_ME },
+      other,
+    ])
+    await untypedTurn($, rig, 't1', 'task-notification', 0)
+    expect(rig.store.get('inbox')).toEqual([other])
+    expect(await hasNote($)).toBe(true)
+  })
+}
+
+if (shape.workerGate !== null) {
+  test('at most two subagent reports are checked per turn of the main loop; a new turn starts the count over', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    await $.prompt.submit({ text: 'build it', ...typed })
+    await rig.clock.advance(0)
+    for (const w of ['w1', 'w2', 'w3']) {
+      await $.turn.complete({
+        answer: 'Deployed and verified.', durationMs: 10, isAborted: false, turnId: w, reason: 'answer', agentId: w,
+      } as TurnCompleteInput)
+      await rig.clock.advance(0)
+    }
+    expect(rig.calls.forks).toBe(2)
+    await turn($, rig, 't2', 0)
+    await $.turn.complete({
+      answer: 'Deployed and verified.', durationMs: 10, isAborted: false, turnId: 'w4', reason: 'answer', agentId: 'w4',
+    } as TurnCompleteInput)
+    await rig.clock.advance(0)
+    expect((rig.store.get('checks') as { trigger: string }[]).filter(c => c.trigger === 'worker').length).toBe(3)
   })
 }
