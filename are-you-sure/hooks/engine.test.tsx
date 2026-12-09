@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On, TurnCompleteInput } from 'claude-code'
 
-import { askAt, instructions, lowEffortKeepsCache, ownWords, parse, skipsAfter } from './engine'
+import { askAt, fit, instructions, lowEffortKeepsCache, ownWords, parse, skipsAfter } from './engine'
 import { shape } from './shape'
 
 // The engine's tests, run against this folder's shape: the same file in every mod (./sync-engine, tests/run).
@@ -86,9 +86,10 @@ const typed = { wait: false, origin: { kind: 'composer' } } as const
 async function turn(
   $: Engine, rig: Rig, turnId: string, requests: number, over: Partial<TurnCompleteInput> = {},
   step: { model?: string; effort?: 'high' | number } = {}, time: { before?: number; perRequest?: number } = {},
+  origin: 'composer' | 'task-notification' = 'composer',
 ) {
   await rig.clock.advance(time.before ?? GAP)
-  await $.prompt.submit({ text: `prompt ${turnId}`, ...typed })
+  await $.prompt.submit({ text: `prompt ${turnId}`, ...typed, origin: { kind: origin } } as never)
   for (let index = 0; index < requests; index++) {
     for await (const _ of $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: index + 1, ...step })) {
       // no chunks
@@ -492,12 +493,19 @@ test("/<name> notes shows this session's notes; notes all shows every session's,
     transcript: titleRow('customTitle', 'Old name') + titleRow('customTitle', 'Fix "the" build') + titleRow('agentName', 'Agent'),
   }
   await turn($, rig, 't1', N)
+  // Each session shows its note (shown topics are per session): empty the band so the next check has room.
+  const empty = async () => {
+    await $.command.run(cmd('off'))
+    await $.command.run(cmd('on'))
+  }
+  await empty()
   // A custom-title row further back than the engine reads: the agent-name row near the end names it instead.
   rig.calls.session = {
     id: 'bbbbbbbb-2222',
     transcript: titleRow('customTitle', 'Too far back') + 'x'.repeat(1 << 20) + titleRow('agentName', 'Other work'),
   }
   await turn($, rig, 't2', N)
+  await empty()
   // No title anywhere: the id alone.
   rig.calls.session = { id: 'cccccccc-3333', transcript: '{"type":"user"}\n' }
   await turn($, rig, 't3', N)
@@ -534,6 +542,140 @@ test("/<name> notes shows this session's notes; notes all shows every session's,
   expect((await $.command.run(cmd('notes'))).text).toContain('No notes in this session yet. 4 kept from other sessions')
   expect((await $.command.run(cmd(''))).text).toContain('4 notes kept (0 from this session)')
 })
+
+test("/<name> show brings this session's notes back to read again; nothing on it counts as an ignore", async ($, on) => {
+  const rig = engine(on, NOTE)
+  on('command.run', () => ({ text: '' }) as never)
+  expect((await $.command.run(cmd('show'))).text).toContain('No notes yet')
+  expect(await hasNote($)).toBe(false)
+  await turn($, rig, 't1', N)
+  const live = await band($, SURFACE)
+  await live.press({ key: shape.knownLabel === null ? 'dismiss' : 'known' })
+  await live.unmount()
+  // A second note stays in the live band, and another session's note is in the log.
+  rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Cache missed', note: 'The fork paid full price.' })
+  await turn($, rig, 't2', N)
+  const other = { at: 1, outcome: 'shown', note: { tag: TAG, topic: 'Elsewhere', note: 'Not this session.' }, session: { id: 'zz' } }
+  rig.store.set('notes', [other, ...(rig.store.get('notes') as unknown[])])
+  const ignored = rig.store.get('ignoredInARow')
+
+  expect((await $.command.run(cmd('show'))).text).toContain("This session's 2 notes above the prompt")
+  const ui = await band($, SURFACE)
+  const text = async () => (await ui.find({ type: 'Box' }))?.text ?? ''
+  // Opens on the newest, with when it came and what became of it.
+  expect(await text()).toContain('The fork paid full price.')
+  expect(await text()).toContain('2/2')
+  expect(await text()).toContain('· Cache missed')
+  expect(await text()).not.toContain('Not this session.')
+  expect(await ui.find({ key: 'known' })).toBe(undefined)
+  expect(await ui.find({ key: 'newer' })).toBe(undefined)
+  expect((await ui.find({ key: 'dismiss' }))?.text).toBe('Close')
+
+  await ui.press({ key: 'older' })
+  expect(await text()).toContain('We set effort to medium.')
+  expect(await text()).toContain('1/2')
+  expect(await ui.find({ key: 'older' })).toBe(undefined)
+  if (shape.knownLabel !== null) {
+    // Said plainly, with a way back: the topic leaves the understood list, and the log says so.
+    expect(await text()).toContain(`You pressed ${shape.knownLabel} on this note`)
+    await ui.press({ key: 'undo' })
+    expect(await text()).not.toContain(`You pressed ${shape.knownLabel}`)
+    expect(await text()).toContain(`pressed ${shape.knownLabel} → Undo ${shape.knownLabel}`)
+    expect(await ui.find({ key: 'undo' })).toBe(undefined)
+    expect((rig.store.get('notes') as { did?: string[] }[])[1]?.did).toEqual([shape.knownLabel, `Undo ${shape.knownLabel}`])
+  } else {
+    expect(await text()).toContain('pressed Dismiss')
+    expect(await ui.find({ key: 'undo' })).toBe(undefined)
+  }
+  await ui.press({ key: 'newer' })
+  expect(await text()).toContain('2/2')
+
+  // Close: the live band again, as it was.
+  await ui.press({ key: 'dismiss' })
+  expect(await text()).toContain('The fork paid full price.')
+  expect(await ui.find({ key: 'older' })).toBe(undefined)
+  expect((await ui.find({ key: 'dismiss' }))?.text).toBe('Dismiss')
+  expect(rig.store.get('ignoredInARow')).toBe(ignored)
+
+  // The action on a note read again fills the prompt box, closes the review and is logged.
+  await $.command.run(cmd('show'))
+  await ui.press({ key: 'older' })
+  await ui.press({ key: 'act' })
+  expect(rig.calls.filled.at(-1)).toBe(shape.action.prompt(JSON.parse(NOTE)))
+  expect(await ui.find({ key: 'older' })).toBe(undefined)
+  expect((rig.store.get('notes') as { did?: string[] }[])[1]?.did?.at(-1)).toBe(shape.action.label)
+  await ui.unmount()
+})
+
+if (shape.explain !== null) {
+  const label = shape.explain.label
+  test(`/<name> show: ${label} opens a note's explainer again, with the action under it, and Back or Older folds it`, async ($, on) => {
+    const rig = engine(on, NOTE_X)
+    on('command.run', () => ({ text: '' }) as never)
+    await turn($, rig, 't1', N)
+    rig.calls.reply = JSON.stringify({ tag: TAG, topic: 'Cache missed', note: 'Paid full price.', explain: '**Full price**' })
+    await turn($, rig, 't2', N)
+    await $.command.run(cmd('show'))
+    const ui = await band($, SURFACE)
+    const text = async () => (await ui.find({ type: 'Box' }))?.text ?? ''
+    await ui.press({ key: 'older' })
+    expect(await ui.find({ key: 'act' })).toBe(undefined)
+    await ui.press({ key: 'learn' })
+    expect(await text()).toContain('Replies come faster.')
+    expect(await ui.find({ key: 'act' })).not.toBe(undefined)
+    await ui.press({ key: 'back' })
+    expect(await text()).not.toContain('Replies come faster.')
+    await ui.press({ key: 'learn' })
+    await ui.press({ key: 'newer' })
+    expect(await text()).not.toContain('Full price')
+    expect(await ui.find({ key: 'learn' })).not.toBe(undefined)
+    await ui.unmount()
+    // Reading again is not using it: nothing written onto either note.
+    expect((rig.store.get('notes') as { did?: string[] }[]).map(e => e.did)).toEqual([undefined, undefined])
+  })
+}
+
+test('topics already shown are listed to the fork and repeats dropped in their own session only', async ($, on) => {
+  const rig = engine(on, NOTE)
+  await turn($, rig, 't1', N)
+  const ui = await band($, SURFACE)
+  await ui.press({ key: 'dismiss' })
+  await ui.unmount()
+  await turn($, rig, 't2', N)
+  expect(rig.calls.prompts[1]).toMatch(/Already flagged earlier[^\n]*:\n- Effort lowered/)
+  rig.calls.session = { id: 'bbbbbbbb-2222', transcript: '' }
+  await turn($, rig, 't3', N)
+  expect(rig.calls.prompts[2]).not.toContain('Already flagged')
+  expect((rig.store.get('notes') as { outcome: string }[]).map(e => e.outcome)).toEqual(['shown', 'duplicate', 'shown'])
+})
+
+test('the note log has no count limit: the oldest go only past 2 Mi characters of JSON, and the newest always stays', () => {
+  const small = Array.from({ length: 500 }, (_, i) => ({ at: i, note: { note: 'x'.repeat(1000) } }))
+  expect(fit(small)).toEqual(small)
+  const big = ['a', 'b', 'c', 'd'].map(id => ({ id, text: 'x'.repeat(600_000) }))
+  expect(fit(big).map(e => e.id)).toEqual(['b', 'c', 'd'])
+  const huge = [{ id: 'old', text: 'x' }, { id: 'new', text: 'x'.repeat(3_000_000) }]
+  expect(fit(huge).map(e => e.id)).toEqual(['new'])
+})
+
+if (shape.turnEndMin !== null) {
+  test('a wake-up turn (a task notification) with a short status reply is not checked at its end; its requests carry over', async ($, on) => {
+    const rig = engine(on, 'NONE')
+    await turn($, rig, 't1', N)
+    expect(rig.calls.forks).toBe(1)
+    // A Monitor event: the reply is one status line.
+    await turn($, rig, 't2', N, { answer: '#3 at T=1: correct, 308 thinking tokens.' }, {}, {}, 'task-notification')
+    expect(rig.calls.forks).toBe(1)
+    // The run is done: the wake-up that summarises it is checked, and t2's requests count toward it.
+    const summary = `The eval is done. ${'T=2 passed 4 of 7. '.repeat(30)}`
+    await turn($, rig, 't3', 1, { answer: summary }, {}, {}, 'task-notification')
+    expect(rig.calls.forks).toBe(2)
+    expect(rig.calls.prompts[1]).toContain('The eval is done.')
+    // A short reply to the person's own prompt is checked as before.
+    await turn($, rig, 't4', N, { answer: 'Done.' })
+    expect(rig.calls.forks).toBe(3)
+  })
+}
 
 test('a survey holding the band hides the note, which is still there once it goes', async ($, on) => {
   const rig = engine(on, NOTE)
@@ -694,7 +836,6 @@ test('a sample is inert: no button on it touches understood, the backoff or the 
   await ui.unmount()
   expect(await hasNote($)).toBe(false)
   expect(rig.calls.filled.length).toBe(1)
-  expect(rig.store.get('understood')).toBe(undefined)
   expect(rig.store.get('ignoredInARow')).toBe(5)
   expect(rig.store.get('notes')).toBe(undefined)
 })
@@ -772,9 +913,9 @@ test('/<name> runs mid-turn instead of waiting for the turn to end', async ($, o
 
 test('instructions and parse: the explainer only when the shape asks for one; understood topics are listed', async () => {
   const text = instructions(shape, [], '', ['Known thing'])
-  expect(text).toContain('already understand these')
+  expect(text).toContain('already know about these')
   expect(text).toContain('- Known thing')
-  expect(instructions(shape, [])).not.toContain('already understand')
+  expect(instructions(shape, [])).not.toContain('already know about')
   if (shape.explain !== null) {
     expect(text).toContain('"explain"')
     expect(text).toContain(`at most ${shape.explain.maxWords} words: ${shape.explain.style}`)
@@ -853,18 +994,25 @@ if (shape.explain !== null) {
 }
 
 if (shape.knownLabel !== null) {
-  test(`${shape.knownLabel} hides the topic for good and tells the fork`, async ($, on) => {
+  test(`${shape.knownLabel} hides the topic for the rest of the session and tells the fork; a new session asks afresh`, async ($, on) => {
     const rig = engine(on, NOTE)
     await turn($, rig, 't1', N)
     const ui = await band($, SURFACE)
     await ui.press({ key: 'known' })
     await ui.unmount()
     expect(await hasNote($)).toBe(false)
-    expect(rig.store.get('understood')).toEqual(['Effort lowered'])
     expect((rig.store.get('notes') as { did?: string[] }[])[0]?.did).toEqual([shape.knownLabel])
     await turn($, rig, 't2', N)
-    expect(rig.calls.prompts[1]).toMatch(/already understand these[^\n]*:\n- Effort lowered/)
+    expect(rig.calls.prompts[1]).toMatch(/already know about these[^\n]*:\n- Effort lowered/)
+    expect(rig.calls.prompts[1]).not.toContain('Already flagged')
     expect(await hasNote($)).toBe(false)
+    expect((rig.store.get('notes') as { outcome: string }[]).map(e => e.outcome)).toEqual(['shown', 'duplicate'])
+    // Another session: neither list, and the same topic is shown again.
+    rig.calls.session = { id: 'bbbbbbbb-2222', transcript: '' }
+    await turn($, rig, 't3', N)
+    expect(rig.calls.prompts[2]).not.toContain('already know about these')
+    expect(rig.calls.prompts[2]).not.toContain('Already flagged')
+    expect(await hasNote($)).toBe(true)
   })
 } else {
   test('no understood button when the shape has none', async ($, on) => {

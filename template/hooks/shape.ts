@@ -44,7 +44,7 @@ export const shape: Shape = {
   // An explainer the fork writes with the note, opened by a button in the band (no extra cost):
   // { label: 'Learn more', maxWords: 120, style: 'plain words, …' }. null = none.
   explain: null,
-  // A button that hides the topic for good, e.g. 'Know this already'. null = none.
+  // A button that hides the topic for the rest of the session, e.g. 'Know this already'. null = none.
   knownLabel: null,
   sample: { tag: 'Side note', topic: 'sample', note: 'This is a sample note, to check the look. Real ones come from the fork.' },
 

@@ -26,21 +26,26 @@ notes; this mod brings the same idea to the desktop app.
 - At the end of a turn the fork also gets Claude's final reply, which isn't part of the cached conversation yet.
 - Nothing runs until you've typed a prompt in the session, so scheduled and background turns cost nothing. Subagents
   don't count.
+- When a background task or a watched log wakes Claude and it only posts a short status line, that turn isn't checked:
+  there's nothing in it to flag, and a benchmark that wakes Claude for every result would otherwise pay for a check each
+  time. The wake-up that sums the run up is checked as usual.
 - you-should-know waits at least 10 minutes between mid-turn checks, and any number fit in one turn, so a 40-minute turn
   gets a few, plus one at its end to see the final reply. After 10 minutes, a turn end checks whatever short turns left
   unchecked. are-you-sure checks once per turn. A note stays above the prompt until you press one of its buttons. Sending a
   prompt, answering Claude's question or starting a new turn doesn't clear it.
 - Claude's next-step box (the one with reply buttons) hides the note while it is open. The app does that, not the mod.
-  Your next message brings the note back, and the note is in `/<mod> notes` either way.
+  Your next message brings the note back, and the note is in `/<mod> show` and `/<mod> notes` either way.
 - If a check finds something while a note is still up, the new note waits behind it: the band says `1/2` and a
   **Next note** button switches between the two. While both wait, no check runs.
 - After you dismiss two notes in a row, the band asks instead of guessing why: **Mute this session**, **Keep them
   coming** (no backing off for the rest of the session) or **Fewer notes** (also what **0** picks). Fewer notes makes
   the mod skip 1 check, then 2, 4, up to 16 as you keep dismissing. Pressing a note's button or **I know this**, or
   opening its details, resets that. Typing past a note doesn't count as ignoring it.
-- It remembers the last 40 topics it showed, across sessions, and doesn't repeat them.
+- It doesn't repeat a topic it already showed in the session, and it leaves alone any topic you pressed **I know this** on.
+  Both hold for that session only: a new session starts fresh, since **I know this** means "not now", not "never again".
 - Every note a check writes is logged, including ones the band never showed: a repeat of an earlier topic, or one that
-  arrived while two notes were already waiting. The log keeps the last 100 across all sessions, and `/<mod> notes` lists the
+  arrived while two notes were already waiting. The log has no count limit: it keeps every note from every session until it
+  holds about 2 MB, more than a year of notes at a few a day, and only then drops the oldest. `/<mod> notes` lists the
   last 10 from the current session (`/<mod> notes all`: from every session, each with its session's title). Each entry also
   records the buttons you pressed on it, in order, for example `pressed Show more → Discuss in chat`.
 
@@ -109,7 +114,7 @@ Each mod adds a slash command named after it. With no argument it prints its sta
 ```
 
 ```
-On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. 0 notes kept (0 from this session). /you-should-know off | on (this session) | sample | notes [all]
+On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k cache read, 0k cache write, 0 uncached in, 0 out. 0 notes kept (0 from this session). /you-should-know off | on (this session) | sample | show | notes [all]
 ```
 
 | Command | Effect |
@@ -117,11 +122,12 @@ On. Last 0 checks: 0 shown, 0 skipped by the backoff. Tokens over 0 forks: 0k ca
 | `/<mod> off` | Mutes the mod in this session only. To turn it off for good, disable the plugin. |
 | `/<mod> on` | Unmutes it. |
 | `/<mod> sample` | Shows the mod's sample note so you can see the look. It costs nothing, and its buttons change nothing: **I know this** on a sample remembers no topic. Run it twice to get two notes and see the `1/2` counter and **Next note**. |
+| `/<mod> show` | Puts every note from this session back in the band to read again, newest first (**Older**, **Newer**), with what became of each. A note you marked **I know this** says so, with **Undo I know this** to let the mod flag that topic again in this session. Nothing you press there counts as ignoring a note. |
 | `/<mod> notes` | Lists the last 10 notes it wrote in this session, newest first, with the reason for any it never showed and the buttons you pressed on each. |
 | `/<mod> notes all` | The same across every session, each note with the title of the session that wrote it. |
 
 When a note is up, press the number next to a button, or **0** to dismiss, once the band has focus, or click the
-buttons. you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for good) or
+buttons. you-should-know works in two steps. First: **Show more**, **I know this** (hides that topic for the rest of the session) or
 **Dismiss** (just this once). **Show more** opens details the side check wrote along with the note, so they cost nothing
 extra, with **Discuss in chat** (puts a question about the note *and the details* in your prompt box, since the check
 wrote the details and Claude never saw them) and **Close** under them. are-you-sure works the same way: its details say
@@ -147,7 +153,7 @@ note from one of my mods is off screen while it sits there; the panel leaves it 
 draws no box at all, so keep it to the recap.
 ```
 
-Either way the note stays in the band until you press one of its buttons, and the log keeps the last 100 notes the
+Either way the note stays in the band until you press one of its buttons, and the log keeps every note the
 mod wrote, shown or not (`/<mod> notes` lists this session's last 10, `/<mod> notes all` every session's).
 
 ## Make your own
@@ -178,7 +184,7 @@ The fields in [`template/hooks/shape.ts`](template/hooks/shape.ts) are commented
 | `skipSurfaces` | Surfaces to stay out of, e.g. `['terminal']`. |
 | `action` | A button's label and the text it puts in the prompt box. |
 | `explain` | `null`, or a **Show more**-style button: the side check also writes an explainer of up to `maxWords` words in `style`, shown in the band when pressed, with the `action` button under it. |
-| `knownLabel` | `null`, or the label of a button that hides the topic for good and tells later checks the person knows it. |
+| `knownLabel` | `null`, or the label of a button that hides the topic for the rest of the session and tells later checks the person knows it. |
 
 Then test it and try it in a real session:
 

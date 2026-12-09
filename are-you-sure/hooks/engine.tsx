@@ -29,8 +29,9 @@ import type { EngineInterface, On, ThemeKey } from 'claude-code'
 // Fewer notes (also 0: skip 1, 2, 4 … shape.skipCap checks). The action, the explainer and the understood button reset it.
 // Only once someone typed in this session (no checks in unattended runs). Each check's tokens go to $.store "checks".
 // Sessions drawn on one of shape.skipSurfaces are left alone.
-// /<name> off mutes this session only; nothing is saved. Topics already shown are kept in $.store and listed to the fork, so a
-// note doesn't come back next turn or next session.
+// /<name> off mutes this session only; nothing is saved. Topics this session already showed, and the ones the person said they
+// know, are read off the note log ($.store "notes") and listed to the fork, so a note doesn't come back next turn. A new
+// session starts with neither list: its context is new, and "I know this" meant "not now", not "never again".
 
 // `explain`: the fork's own longer explainer (markdown), only when the shape asks for one (Shape.explain).
 export type Note = { tag: string; topic: string; note: string; explain?: string }
@@ -71,8 +72,8 @@ export type Shape = {
   // null: no explainer. Else the fork also writes one (a bold title line, then at most maxWords words in `style`), and a button
   // labelled `label` opens it in the band at no extra cost. The action button then shows only under the explainer.
   explain: { label: string; maxWords: number; style: string } | null
-  // null: no such button. Else a button with this label marks the topic as understood: it is cleared, kept in $.store
-  // (`understood`, last 40) and listed to the fork as something never to flag again.
+  // null: no such button. Else a button with this label marks the topic as understood: it is cleared, and for the rest of the
+  // session listed to the fork as something not to flag again ("I know, and don't need it now": a new session asks afresh).
   knownLabel: string | null
   // /<name> sample shows this note, to check the look without a fork; run twice, a second copy of it stacks behind the first.
   sample: Note
@@ -84,13 +85,16 @@ export type Shape = {
   effort: 'low' | 'session'
 }
 
-const KNOWN_MAX = 40
 // Notes the band holds at once: the one it shows and one waiting behind it. Full, it stops checking rather than drop either.
 const BAND_MAX = 2
 const EXPLAIN_MAX = 4_000
 const CHECKS_KEPT = 50
 // Every note a fork writes is logged, shown or not, with the buttons pressed on it: /<name> notes reads them back.
-const NOTES_KEPT = 100
+// No count: every note is kept until the log reaches NOTES_MAX_CHARS of JSON, then the oldest go. $.store refuses a store over
+// 4 MiB of JSON in all, and a refusal would stop every write (the backoff, the check log), so the log stops well short. Counted
+// in characters: Czech text is ~1.1 bytes a character, CJK 3, so 2 Mi characters stays under 4 MiB for anything but a log of
+// CJK alone. A note is ~1.1 KB (the explainer is most of it): ~1,900 notes, over a year at the owner's pace.
+const NOTES_MAX_CHARS = 2 * 1024 * 1024
 const NOTES_SHOWN = 10
 
 type Check = {
@@ -126,6 +130,14 @@ type Logged = {
   did?: string[]
 }
 
+// A turn something other than the person started (a background task done, a Monitor event, a trigger) whose final reply is
+// shorter than this is not checked at its end: a status line ("#3 at T=1: correct, 308 thinking tokens.") has nothing to doubt
+// or flag, and every check re-reads the whole conversation from the cache. A benchmark watched with a Monitor woke the owner's
+// session 42 times in one afternoon, are-you-sure checking at every end. Its requests stay counted, so the next turn end that
+// does check covers them. Measured there (69 wake-ups): status lines ran 26–405 characters, the summaries that end a run
+// 888–4,263.
+const WAKE_REPLY_MIN = 500
+
 // A main-loop turn that ended: its reply (<last_reply>) and how many requests it ran.
 type TurnEnd = { turnId: string; answer: string; requests: number }
 
@@ -152,13 +164,24 @@ type State = {
   // The turn the main loop is in and how many requests it ran (turnEndMin).
   turnId: string | undefined
   turnRequests: number
+  // The origin kind of the latest prompt.submit, and whether the turn the main loop is in was started by something other than
+  // the person (a task notification, a trigger, a peer): fixed at the turn's first request, so a notification queued meanwhile
+  // doesn't relabel it. A wake-up's end checks only when its reply is long enough to say something (WAKE_REPLY_MIN).
+  lastOrigin: string | undefined
+  isWakeUp: boolean
   // The main loop's model and effort, from its last request: decide whether the fork may ask for low effort.
   model: string | undefined
   hasNumericEffort: boolean
   // A low-effort fork wrote more to the cache than it read: the model doesn't take effort per message here after all (a
   // third-party provider, a gateway, a refusal by the API). No more low-effort forks this session.
   lowEffortMissed: boolean
+  // /<name> show: this session's logged notes, drawn in the band in place of the live ones until Close (Review).
+  review: Review | undefined
 }
+
+// /<name> show: the session's notes from the log, oldest first, `at` the one on screen (opens on the newest), and whether the
+// explainer is open. The live band waits behind it untouched.
+type Review = { list: Logged[]; at: number; isExpanded: boolean }
 
 const fresh = (): State => ({
   band: [],
@@ -174,9 +197,12 @@ const fresh = (): State => ({
   lastCheckAt: undefined,
   turnId: undefined,
   turnRequests: 0,
+  lastOrigin: undefined,
+  isWakeUp: false,
   model: undefined,
   hasNumericEffort: false,
   lowEffortMissed: false,
+  review: undefined,
 })
 
 // Models with per_turn_effort in Claude Code 2.1.336's model table: there a fork's effort is stated after its prompt, so a level
@@ -248,7 +274,8 @@ export const instructions = (
       : `Already flagged earlier (never repeat these, even reworded):\n${known.map(t => `- ${t}`).join('\n')}`,
     understood.length === 0
       ? ''
-      : `The person said they already understand these (never flag them or a close variant):\n${understood.map(t => `- ${t}`).join('\n')}`,
+      : 'The person said they already know about these and need no note on them now (never flag them or a close variant):\n'
+        + understood.map(t => `- ${t}`).join('\n'),
   ].filter(line => line !== '').join('\n')
 
 export const parse = (shape: Shape, text: string): Note | null => {
@@ -275,9 +302,23 @@ const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').tri
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
 
-async function readKnown($: EngineInterface, key: 'known' | 'understood' = 'known'): Promise<string[]> {
-  const raw = await $.store.get(key).catch(() => undefined)
-  return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === 'string') : []
+const undoLabel = (shape: Shape) => `Undo ${shape.knownLabel ?? ''}`
+
+// Whether the person pressed the understood button on this note and didn't take it back (/<name> show's Undo).
+const isMarkedKnown = (shape: Shape, e: Logged) =>
+  shape.knownLabel !== null && e.did?.includes(shape.knownLabel) === true && !e.did.includes(undoLabel(shape))
+
+// The topics this session's notes rule out, read off the log: `known`, the ones shown (never repeated, even reworded) and
+// `understood`, the ones the person pressed the understood button on (never flagged, close variants too). Both per session:
+// that button means "I know, and don't need it now", not "I'll catch it myself every time", and a new session is a new context
+// (the built-in lists only the session's own lines too). An Undo takes the topic off both, so it may come back.
+async function sessionTopics(shape: Shape, $: EngineInterface) {
+  const { mine } = await sessionNotes($)
+  const topics = (list: Logged[]) => [...new Set(list.map(e => e.note.topic))]
+  const understood = topics(mine.filter(e => isMarkedKnown(shape, e)))
+  const isUndone = (e: Logged) => e.did?.includes(undoLabel(shape)) === true
+  const known = topics(mine.filter(e => e.outcome === 'shown' && !isUndone(e) && !isMarkedKnown(shape, e)))
+  return { known, understood }
 }
 
 async function log($: EngineInterface, check: Check) {
@@ -307,8 +348,17 @@ async function logNote($: EngineInterface, entry: Logged) {
     const session = await sessionOf($)
     const raw = await $.store.get('notes').catch(() => undefined)
     const list = Array.isArray(raw) ? raw : []
-    await $.store.set('notes', [...list, session === undefined ? entry : { ...entry, session }].slice(-NOTES_KEPT))
+    await $.store.set('notes', fit([...list, session === undefined ? entry : { ...entry, session }]))
   })
+}
+
+// The log as it fits NOTES_MAX_CHARS: the oldest entries dropped until it does. The newest always stays.
+export function fit<T>(list: T[]): T[] {
+  const sizes = list.map(e => JSON.stringify(e).length + 1)
+  let total = sizes.reduce((n, size) => n + size, 2)
+  let from = 0
+  while (total > NOTES_MAX_CHARS && from < list.length - 1) total -= sizes[from++] ?? 0
+  return list.slice(from)
 }
 
 // How much of the transcript's end titleOf reads. The title rows are appended again and again as the session goes on: in the
@@ -389,8 +439,7 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
       await log($, { at: startedAt, trigger, outcome: 'skipped', ms: 0 })
       return
     }
-    const known = await readKnown($)
-    const understood = await readKnown($, 'understood')
+    const { known, understood } = await sessionTopics(shape, $)
     const isLow = shape.effort === 'low' && !st.lowEffortMissed && !st.hasNumericEffort && st.model !== undefined
       && lowEffortKeepsCache(st.model)
     const effort = isLow ? 'low' : 'session'
@@ -428,7 +477,6 @@ async function check(st: State, shape: Shape, $: EngineInterface, trigger: Check
     const noted = found === null ? undefined : logNote($, { at: startedAt, outcome, note: found, effort }).catch(() => undefined)
     await log($, { at: startedAt, trigger, outcome, ms, effort, ...tokens })
     await noted
-    if (outcome === 'shown' && found !== null) await $.store.set('known', [...known, found.topic].slice(-KNOWN_MAX))
   } finally {
     st.isChecking = false
     const end = st.pendingEnd
@@ -460,10 +508,11 @@ async function closeTurn(st: State, shape: Shape, $: EngineInterface, end: TurnE
   else await check(st, shape, $, 'end', end.turnId, end.answer)
 }
 
-// Empty the band: /<name> off.
+// Empty the band: /<name> off. A review open in it goes too.
 function clear(st: State, $: EngineInterface) {
   st.band = []
   st.at = 0
+  st.review = undefined
   $.ui.invalidate('ui.render')
 }
 
@@ -514,12 +563,10 @@ async function collapse(st: State, $: EngineInterface, pinned: Pinned) {
   if (!pinned.isSample) await mark($, pinned.loggedAt, BACK)
 }
 
-// Know this already: never flag the topic again, in any session.
+// Know this already: no note on the topic again in this session. The press on the log entry is what says so (sessionTopics).
 async function understand(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) {
   if (!drop(st, $, pinned) || pinned.isSample) return
   await resetBackoff($)
-  const list = await readKnown($, 'understood')
-  await $.store.set('understood', [...list, pinned.note.topic].slice(-KNOWN_MAX))
   if (shape.knownLabel !== null) await mark($, pinned.loggedAt, shape.knownLabel)
 }
 
@@ -586,40 +633,105 @@ async function act(st: State, shape: Shape, $: EngineInterface, pinned: Pinned) 
   await mark($, pinned.loggedAt, shape.action.label)
 }
 
+// The person's own clock: toISOString would print UTC.
+const two = (n: number) => String(n).padStart(2, '0')
+const when = (at: number) => {
+  const d = new Date(at)
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
+}
+
+// What became of a logged note, for /<name> notes and /<name> show: " · never shown (duplicate) · low effort · pressed A → B".
+const fate = (e: Logged) => {
+  const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
+  const more = e.note.explain === undefined ? '' : ' · came with details'
+  const did = e.did === undefined || e.did.length === 0 ? '' : ` · pressed ${e.did.join(' → ')}`
+  const effort = e.effort === undefined ? '' : e.effort === 'low' ? ' · low effort' : " · session's effort"
+  return `${why}${effort}${more}${did}`
+}
+
+// The notes logged in this session, oldest first, and everything kept.
+async function sessionNotes($: EngineInterface) {
+  const kept = await readLog($)
+  const here = await $.session.id().catch(() => undefined)
+  return { kept, here, mine: kept.filter(e => e.session?.id === here) }
+}
+
 // /<name> notes: the notes themselves, newest first — including the ones the band never showed. This session's alone; with
 // `all`, every session's (notes logged before sessions were recorded too), each line saying which session wrote it.
 async function listNotes(shape: Shape, $: EngineInterface, isAll: boolean) {
-  const kept = await readLog($)
-  if (kept.length === 0) return `No notes yet. Every note a fork writes is kept, shown or not; the last ${NOTES_KEPT} stay.`
-  const here = await $.session.id().catch(() => undefined)
-  const mine = kept.filter(e => e.session?.id === here)
+  const { kept, here, mine } = await sessionNotes($)
+  if (kept.length === 0) return 'No notes yet. Every note a fork writes is kept, shown or not.'
   const list = isAll ? kept : mine
   if (list.length === 0) {
     return `No notes in this session yet. ${kept.length} kept from other sessions: /${shape.name} notes all.`
-  }
-  // The person's own clock: toISOString would print UTC.
-  const two = (n: number) => String(n).padStart(2, '0')
-  const when = (at: number) => {
-    const d = new Date(at)
-    return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`
   }
   const where = (e: Logged) => {
     if (!isAll || e.session === undefined) return ''
     if (e.session.id === here) return ' · this session'
     return e.session.title === undefined ? ` · session ${e.session.id.slice(0, 8)}` : ` · in "${e.session.title}"`
   }
-  const lines = list.slice(-NOTES_SHOWN).reverse().map(e => {
-    const why = e.outcome === 'shown' ? '' : ` · never shown (${e.outcome})`
-    const more = e.note.explain === undefined ? '' : ' · came with details'
-    const did = e.did === undefined || e.did.length === 0 ? '' : ` · pressed ${e.did.join(' → ')}`
-    const effort = e.effort === undefined ? '' : e.effort === 'low' ? ' · low effort' : " · session's effort"
-    return `- ${when(e.at)}${where(e)} · ${e.note.topic}${why}${effort}${more}${did}\n  ${e.note.note}`
-  })
+  const lines = list.slice(-NOTES_SHOWN).reverse().map(e => `- ${when(e.at)}${where(e)} · ${e.note.topic}${fate(e)}\n  ${e.note.note}`)
   const shown = Math.min(NOTES_SHOWN, list.length)
   const head = isAll
-    ? `${shown} of ${kept.length} notes kept across sessions, newest first (/${shape.name} keeps ${NOTES_KEPT}):`
+    ? `${shown} of ${kept.length} notes kept across sessions, newest first:`
     : `${shown} of ${mine.length} notes from this session, newest first (${kept.length} kept across sessions: /${shape.name} notes all):`
   return [head, ...lines].join('\n')
+}
+
+// /<name> show: every note this session's checks wrote, shown or not, back in the band to read again, newest first. Nothing
+// on it counts toward the backoff; the action and Undo are written onto the note's log entry like any press.
+async function openReview(st: State, shape: Shape, $: EngineInterface) {
+  const { kept, mine } = await sessionNotes($)
+  if (mine.length === 0) {
+    return kept.length === 0
+      ? 'No notes yet in this session.'
+      : `No notes in this session yet. ${kept.length} kept from other sessions: /${shape.name} notes all lists them.`
+  }
+  st.review = { list: mine, at: mine.length - 1, isExpanded: false }
+  $.ui.invalidate('ui.render')
+  const known = mine.filter(e => isMarkedKnown(shape, e)).length
+  const more = known === 0 ? '' : ` ${known} you marked ${shape.knownLabel}; Undo there lets the topic come back.`
+  return `This session's ${mine.length} note${mine.length === 1 ? '' : 's'} above the prompt, newest first.${more} Close puts them away.`
+}
+
+function closeReview(st: State, $: EngineInterface) {
+  st.review = undefined
+  $.ui.invalidate('ui.render')
+}
+
+// Older / Newer: one step through the session's notes, the explainer folded.
+function stepReview(st: State, $: EngineInterface, by: number) {
+  const review = st.review
+  if (review === undefined) return
+  review.at = Math.max(0, Math.min(review.list.length - 1, review.at + by))
+  review.isExpanded = false
+  $.ui.invalidate('ui.render')
+}
+
+function expandReview(st: State, $: EngineInterface, isExpanded: boolean) {
+  if (st.review === undefined) return
+  st.review.isExpanded = isExpanded
+  $.ui.invalidate('ui.render')
+}
+
+// Undo I know this: written onto the note's entry, which takes the topic off both of this session's lists (sessionTopics), so a
+// later check may flag it again. The review shows it at once.
+async function undoKnown(st: State, shape: Shape, $: EngineInterface, entry: Logged) {
+  if (st.review === undefined || !isMarkedKnown(shape, entry)) return
+  entry.did = [...(entry.did ?? []), undoLabel(shape)]
+  $.ui.invalidate('ui.render')
+  await mark($, entry.at, undoLabel(shape))
+}
+
+// The action on a note read again: as on a live one (the prompt box, then the log), and the review closes so the box shows.
+async function actReview(st: State, shape: Shape, $: EngineInterface, entry: Logged) {
+  if (st.review === undefined) return
+  closeReview(st, $)
+  const ask = shape.action.prompt(entry.note)
+  const box = await $.prompt.read().catch(() => undefined)
+  const draft = box?.text.trim() ?? ''
+  await $.prompt.fill({ text: draft === '' ? ask : `${box?.text ?? ''}\n\n${ask}` }).catch(() => undefined)
+  await mark($, entry.at, shape.action.label)
 }
 
 // For the status line: "5 notes kept (2 from this session)".
@@ -644,7 +756,7 @@ async function status(st: State, shape: Shape, $: EngineInterface) {
     `${checks.filter(c => c.outcome === 'skipped').length} skipped by the backoff. Tokens over ${forks.length} forks:`,
     `${k(sum('cacheRead'))} cache read, ${k(sum('cacheWrite'))} cache write, ${sum('input')} uncached in, ${sum('output')} out.`,
     low + session === 0 ? '' : `Effort: ${low} low, ${session} at the session's.`,
-    `${await noteCount($)}. /${shape.name} off | on (this session) | sample | notes [all]`,
+    `${await noteCount($)}. /${shape.name} off | on (this session) | sample | show | notes [all]`,
   ].filter(part => part !== '').join(' ')
 }
 
@@ -657,8 +769,8 @@ export function hooks(on: On, shape: Shape) {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: shape.name,
-      description: `${shape.about}: off/on (this session), sample, notes (this session's; all: every session's), or status with no argument`,
-      argumentHint: '[on|off|sample|notes [all]]',
+      description: `${shape.about}: off/on (this session), sample, show (this session's notes again), notes [all], or status`,
+      argumentHint: '[on|off|sample|show|notes [all]]',
       // Runs while a turn is in flight instead of queueing behind it: every answer reads or sets this mod's own state only.
       immediate: true,
     })
@@ -693,6 +805,7 @@ export function hooks(on: On, shape: Shape) {
     }
     const [verb, more] = arg.split(/\s+/)
     if (verb === 'notes') return { text: await listNotes(shape, $, more === 'all') }
+    if (verb === 'show') return { text: await openReview(st, shape, $) }
     return { text: await status(st, shape, $) }
   })
 
@@ -701,6 +814,7 @@ export function hooks(on: On, shape: Shape) {
   // reading has to survive it.
   on('prompt.submit', async (_$, e, next) => {
     try {
+      st.lastOrigin = e.origin.kind
       if (e.origin.kind === 'composer' || e.origin.kind === 'bridge') {
         st.hasTyped = true
         if (st.theirs === '' && e.isMeta !== true) st.theirs = ownWords(e.text)
@@ -716,6 +830,8 @@ export function hooks(on: On, shape: Shape) {
     if (st.turnId !== e.turnId) {
       st.turnId = e.turnId
       st.turnRequests = 0
+      // No prompt seen (a reload mid-session): taken as the person's, checked as before.
+      st.isWakeUp = st.lastOrigin !== undefined && st.lastOrigin !== 'composer' && st.lastOrigin !== 'bridge'
     }
     st.turnRequests += 1
     st.model = e.model
@@ -731,7 +847,10 @@ export function hooks(on: On, shape: Shape) {
     const result = await next(e)
     if (e.agentId === undefined && !e.isAborted && e.reason !== 'refusal' && shape.turnEndMin !== null) {
       const requests = st.turnId === e.turnId ? st.turnRequests : 0
-      void closeTurn(st, shape, $, { turnId: e.turnId, answer: e.answer, requests }).catch(() => undefined)
+      const isWakeUp = st.turnId === e.turnId && st.isWakeUp
+      if (!isWakeUp || e.answer.trim().length >= WAKE_REPLY_MIN) {
+        void closeTurn(st, shape, $, { turnId: e.turnId, answer: e.answer, requests }).catch(() => undefined)
+      }
     }
     return result
   })
@@ -739,6 +858,69 @@ export function hooks(on: On, shape: Shape) {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     // A survey (hasSurvey) takes the whole row, the built-in's way; the note stays in the band and is drawn again when it goes.
     // Neither of the desktop app's question UIs sets hasSurvey (measured, see AGENTS.md), so this branch has not been seen to run.
+    if (st.review !== undefined && !e.props.hasSurvey) {
+      const review = st.review
+      const entry = review.list[review.at]
+      if (entry === undefined) return next(e)
+      const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+      const { note } = entry
+      const ink = (shape.tags.find(t => t.label === note.tag) ?? shape.tags[0])?.color ?? 'warning'
+      const explainer = shape.explain !== null && note.explain !== undefined ? note.explain : undefined
+      const isKnown = isMarkedKnown(shape, entry)
+      // The same steps as a live note (read more first, then the action under the explainer), minus anything that judges it:
+      // no known button and no Dismiss. Undo where the person pressed the understood button; Close puts the whole review away.
+      const buttons: { key: string; label: string; onPress: () => unknown }[] = []
+      if (!review.isExpanded && explainer !== undefined && shape.explain !== null) {
+        buttons.push({ key: 'learn', label: shape.explain.label, onPress: () => expandReview(st, $, true) })
+      }
+      if (review.isExpanded || explainer === undefined) {
+        buttons.push({ key: 'act', label: shape.action.label, onPress: () => actReview(st, shape, $, entry) })
+      }
+      if (isKnown) buttons.push({ key: 'undo', label: undoLabel(shape), onPress: () => undoKnown(st, shape, $, entry) })
+      if (review.isExpanded) buttons.push({ key: 'back', label: BACK, onPress: () => expandReview(st, $, false) })
+      if (review.at > 0) buttons.push({ key: 'older', label: 'Older', onPress: () => stepReview(st, $, -1) })
+      if (review.at < review.list.length - 1) buttons.push({ key: 'newer', label: 'Newer', onPress: () => stepReview(st, $, 1) })
+      return (
+        <Box flexDirection="column" marginTop={1}>
+          <Box flexDirection="row" alignItems="flex-start">
+            <Box flexShrink={0}>
+              <Text color={ink} bold>
+                {note.tag}
+              </Text>
+              <Text color="subtle">{` ${review.at + 1}/${review.list.length}`}</Text>
+              <Text color="subtle"> · </Text>
+            </Box>
+            <Text wrap="wrap">{note.note}</Text>
+          </Box>
+          <Text color="subtle" wrap="wrap">{`${when(entry.at)} · ${note.topic}${fate(entry)}`}</Text>
+          {isKnown ? (
+            <Text color="warning" wrap="wrap">
+              {`You pressed ${shape.knownLabel} on this note: ${shape.name} won't flag it again in this session.`
+                + ` ${undoLabel(shape)} takes that back.`}
+            </Text>
+          ) : null}
+          {review.isExpanded && explainer !== undefined ? (
+            <Box marginTop={1}>
+              <Markdown key="explain" text={explainer} />
+            </Box>
+          ) : null}
+          <Box flexWrap="wrap" marginTop={1}>
+            {buttons.map((b, i) => (
+              <Box key={`box-${b.key}`} marginRight={3}>
+                <Button key={b.key} hotkey={String(i + 1)} plain onPress={b.onPress}>
+                  {b.label}
+                </Button>
+              </Box>
+            ))}
+            <Box marginRight={3}>
+              <Button key="dismiss" hotkey="0" plain dimColor role="dismiss" onPress={() => closeReview(st, $)}>
+                Close
+              </Button>
+            </Box>
+          </Box>
+        </Box>
+      )
+    }
     const pinned = st.band[st.at]
     if (pinned === undefined || st.isMuted || e.props.hasSurvey) return next(e)
     const { note, isExpanded } = pinned

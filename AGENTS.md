@@ -88,6 +88,11 @@ surfaces, prompt box) through `claude-code/testing`.
 - `/<mod>` is registered `immediate`: typed mid-turn it runs at once instead of queueing behind the turn. Every answer it gives
   reads or sets the mod's own state only, so nothing in it may depend on where the turn is.
 - No check before a typed prompt (`origin.kind` `composer` or `bridge`), so scheduled and background turns cost nothing.
+- A wake-up (a turn whose prompt came from anything but `composer` / `bridge`: a task notification, a Monitor event, a trigger)
+  isn't checked at its end when its reply is under `WAKE_REPLY_MIN` (500) characters; its requests carry over. A benchmark
+  watched with a Monitor woke the owner's dotware session 42 times (69 wake-ups in all), and are-you-sure (`turnEndMin` 1)
+  forked at every one. Status lines there ran 26–405 characters, run summaries 888–4,263. The origin is taken at the turn's
+  first request (`isWakeUp`), so a notification queued during a typed turn doesn't relabel it.
 - Subagent requests (`agentId` set) neither count nor trigger; aborted and refused turns don't check at their end.
 - Requests since the last check carry over between turns. `minGapMinutes` null: at most one check per turn. Else any number
   per turn, in wall-clock minutes (`$.clock.now()`). Mid-turn: `everyRequests`
@@ -115,7 +120,9 @@ surfaces, prompt box) through `claude-code/testing`.
   Mute this session (as `/<mod> off`), Keep them coming (count reset, Dismiss counts nothing for the rest of the session) or
   Fewer notes, which 0 also picks (the count goes one past `askAt`, so the backoff starts and it doesn't ask again until a
   reset). The answer is written onto the dismissed note's log entry. Not asked when the band is full or muted: the guess stands.
-- The understood button keeps the topic in `$.store` (`understood`, last 40), listed to the fork; a note on such a topic is a `duplicate`.
+- The understood button means "I know, and don't need it now", not "I'll catch it myself every time" (the owner's call,
+  2026-12-09). The press on the note's log entry is the record: for the rest of the session the topic is listed to the fork
+  (`understood`) and a note on it is a `duplicate`. A new session starts without it.
 - **The desktop app's next-step box takes the band's row, and no plugin can get it back.** That box (reply buttons, drawn under
   a reply once the turn ends) leaves the note off screen until the next prompt, when the app composes the band again and the
   note returns by itself. Measured 2026-12-07 by writing the band's props to `$.store`: while the box is open the engine still
@@ -130,12 +137,17 @@ surfaces, prompt box) through `claude-code/testing`.
   fork wrote, so `/<mod> notes` reads back whatever the band was hiding.
 - A real survey (`AbovePrompt`'s `hasSurvey`) takes the whole row, the built-in's way. Neither question UI sets it, so that
   branch has never been seen to run; a variant that kept the note's text under a survey was written and reverted untested.
-- Every note a fork writes goes to `$.store` (`notes`, last 100) with its outcome, `duplicate` and `stale` ones included: a note
+- Every note a fork writes goes to `$.store` (`notes`: no count, oldest dropped past 2 Mi characters of JSON, `fit`;
+  `$.store` refuses a store over 4 MiB, which would stop every write) with its outcome, `duplicate` and `stale` ones included: a note
   is never lost because the band didn't show it. `/<mod> notes` prints this session's last 10, newest first; `/<mod> notes all`
   every session's, each line naming its session. `$.store` is one file that every session shares, so each entry records
   `session` (`id`, and `title` when found). The title is in no API: `titleOf` takes the transcript's last `custom-title` row,
   else `agent-name`, from its last MiB (`$.session.info().transcriptPath`). Entries logged before that have no `session` and
   show under `all` only.
+- `/<mod> show` draws this session's logged notes in the band (`st.review`) in place of the live ones, which wait untouched until
+  Close. Opens on the newest; Older / Newer step; the explainer and the action as on a live note, no known button, no Dismiss.
+  A note the person pressed the understood button on says so plainly, with an Undo that takes its topic off both of the
+  session's lists, so a later check may flag it again. Only the action and Undo are written onto the entry; nothing there touches the backoff. `/<mod> off` closes it.
 - Each button the person presses is written onto that note's entry (`did`, in order: the explainer's label, the understood
   label, `Back`, the action's label, `Dismiss` or `Close`), so the log says what became of a note, not only whether it reached the
   band. The band's note carries `loggedAt` to find its entry. `logNote` and `mark` rewrite the whole list, so both go through
@@ -143,13 +155,16 @@ surfaces, prompt box) through `claude-code/testing`.
   two sessions writing in the same instant can still race. `/<mod> notes` prints local time.
 - Buttons take the note they were drawn with (`Pinned`), not `st.band[st.at]`, and a second press on a note already gone does
   nothing. The tests can't stage a press on a stale drawing (`ui.press` presses the current one), so that part is unpinned.
-- A sample is inert: no button on it writes `understood`, resets or advances the backoff, or touches the log. **I know this**
-  on a sample used to put `"sample"` into `understood` for good.
+- A sample is inert: no button on it resets or advances the backoff or touches the log (so nothing lands on `understood`).
+  **I know this** on a sample used to put `"sample"` into `understood` for good.
 - The action button's prompt gets the whole note, `explain` included (the shapes append it): the fork wrote the details in a
   reply of its own, so the main thread has never seen them.
 - you-should-know's `look` rules borrow ideas from Claude Code's built-in You should know prompt, rewritten: never paste
   that prompt's text into this repo (it's Anthropic's, the repo is MIT).
-- Shown topics are kept in `$.store` (`known`, last 40), listed to the fork, and a repeat is dropped as `duplicate`.
+- Shown topics (`known`) are this session's `shown` log entries, listed to the fork, and a repeat is dropped as `duplicate`.
+  Both lists come from `sessionTopics` (the note log, filtered by session), so neither crosses sessions, as the built-in's
+  default (its own lines only). Before 2026-12-09 both were global `$.store` keys (`known`, `understood`, last 40 each);
+  those keys are no longer read.
 - A prompt sent while a check runs doesn't drop its note: notes outlive prompts, and the fork is paid for. A note is `stale`
   only when the band filled up meanwhile, `muted` when `/<mod> off` came in meanwhile. A shown one goes into the band with
   no await after the outcome is decided, so nothing slips in between.
